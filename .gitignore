@@ -1,0 +1,28 @@
+# Python
+backend/.venv/
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# Node
+node_modules/
+.next/
+dist/
+build/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Database and vector storage
+*.db
+backend/data/chroma/
+data/chroma/
+
+# Generated files
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
