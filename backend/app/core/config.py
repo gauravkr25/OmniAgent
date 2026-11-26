@@ -15,15 +15,30 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 60 * 12
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
-    # LLM provider (any OpenAI-compatible chat-completions endpoint)
-    llm_provider: str = "openai"  # "openai" (OpenAI-compatible) | "none"
+    # LLM provider (multi-provider OpenAI-compatible with automatic failover)
+    llm_provider: str = "openai"  # legacy single-provider toggle ("openai" | "none")
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
+
+    llm_provider_priority: str = "gemini,groq,openrouter"
+
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    gemini_model: str = "gemini-3-flash-preview"
+
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "openai/gpt-oss-20b"
+
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "openai/gpt-4o-mini"
+
     llm_timeout_seconds: float = 90.0
-    llm_max_retries: int = 5
-    llm_base_backoff_seconds: float = 4.0
-    llm_max_backoff_seconds: float = 65.0
+    llm_max_retries: int = 3
+    llm_base_backoff_seconds: float = 3.0
+    llm_max_backoff_seconds: float = 45.0
     llm_rpm_limit: int = 10
 
     # Embeddings
@@ -68,7 +83,14 @@ class Settings(BaseSettings):
 
     @property
     def llm_configured(self) -> bool:
-        return self.llm_provider != "none" and bool(self.llm_api_key)
+        if self.llm_provider == "none":
+            return False
+        return bool(
+            self.gemini_api_key
+            or self.groq_api_key
+            or self.openrouter_api_key
+            or self.llm_api_key
+        )
 
 
 @lru_cache

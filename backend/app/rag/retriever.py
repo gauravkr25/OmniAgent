@@ -32,6 +32,9 @@ class EvidenceItem:
     url: str | None
     text: str
     score: float
+    doi: str | None = None
+    source: str | None = None
+    external_id: str | None = None
 
 
 def sanitize_filename(name: str) -> str:
@@ -246,6 +249,9 @@ def _to_evidence(chunk: RetrievedChunk, paper_map: dict[str, ResearchPaper], doc
         url=paper.paper_url or paper.pdf_url,
         text=chunk.text,
         score=round(chunk.score, 4),
+        doi=paper.doi,
+        source=paper.source,
+        external_id=paper.external_id,
     )
 
 

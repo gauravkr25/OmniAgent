@@ -67,6 +67,7 @@ export interface ResearchResult {
     conflicting_findings?: string[];
     research_gaps?: string[];
     limitations?: string[];
+    unsupported_claims?: string[];
   };
   verification_status: string;
   processing_seconds: number;
@@ -140,6 +141,7 @@ export interface SystemHealth {
   status: string;
   llm_configured: boolean;
   llm_model?: string | null;
+  configured_providers?: { name: string; model: string }[];
   embedding_provider: string;
   vector_backend: string;
 }

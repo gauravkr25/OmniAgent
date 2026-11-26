@@ -138,7 +138,15 @@ export const api = {
 
   streamResearchEvents: async (
     sessionId: string,
-    onEvent: (ev: { type: string; agent?: string; elapsed?: number; error?: string }) => void,
+    onEvent: (ev: {
+      type: string;
+      agent?: string;
+      elapsed?: number;
+      error?: string;
+      provider?: string;
+      model?: string;
+      fallback_from?: string;
+    }) => void,
     signal: AbortSignal
   ) => {
     const token = getToken();

@@ -25,7 +25,7 @@ from app.models import (
     ResearchSession,
     SessionPaper,
 )
-from app.rag.embeddings import EmbeddingService
+from app.rag.embeddings import EmbeddingService, cosine_similarity
 from app.rag.retriever import ingest_paper_content, retrieve_evidence
 from app.rag.vector_store import VectorStore
 from app.research.sources import (
@@ -36,12 +36,176 @@ from app.research.sources import (
     search_crossref,
     search_semantic_scholar,
 )
+from app.services.citation_integrity import (
+    find_unsupported_numerical_claims,
+    normalize_bracketed_citations,
+)
 from app.services.llm import LLMClient, LLMQuotaExhaustedError, LLMUnavailableError
 from app.services.report_generator import build_markdown_report
 
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def normalize_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        return "\n".join(str(x) for x in val if x is not None)
+    return str(val)
+
+
+def normalize_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [val.strip()] if val.strip() else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    return [str(val).strip()] if str(val).strip() else []
+
+
+def normalize_dict_list(val: Any) -> list[dict[str, Any]]:
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, (list, tuple)):
+        return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def normalize_cited_numbers(val: Any, max_index: int) -> list[int]:
+    """Normalize LLM-returned cited_numbers (list, scalar int, or string) into sorted valid 1-based indices."""
+    if val is None or max_index < 1:
+        return []
+    nums: set[int] = set()
+    if isinstance(val, bool):
+        return []
+    if isinstance(val, int):
+        if 1 <= val <= max_index:
+            nums.add(val)
+    elif isinstance(val, str):
+        for m in re.findall(r"\d+", val):
+            n = int(m)
+            if 1 <= n <= max_index:
+                nums.add(n)
+    elif isinstance(val, (list, tuple, set)):
+        for item in val:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, int) and 1 <= item <= max_index:
+                nums.add(item)
+            elif isinstance(item, str):
+                for m in re.findall(r"\d+", item):
+                    n = int(m)
+                    if 1 <= n <= max_index:
+                        nums.add(n)
+    return sorted(nums)
+
+
+_REPAIR_STOPWORDS = {
+    "about", "after", "also", "although", "among", "another", "because", "between",
+    "could", "during", "every", "first", "found", "however", "including", "large",
+    "method", "methods", "model", "models", "other", "paper", "papers", "research",
+    "results", "several", "should", "since", "studies", "study", "system", "systems",
+    "their", "there", "these", "those", "through", "using", "where", "which", "while",
+    "would",
+}
+
+
+async def repair_unambiguous_citations(
+    text: str,
+    evidence: list[dict[str, Any]],
+    embedder: EmbeddingService | None = None,
+) -> str:
+    """Attach [n] markers to uncited sentences ONLY when a single evidence chunk unambiguously supports them."""
+    if not text or not evidence:
+        return text
+
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    uncited_indices = [i for i, s in enumerate(sentences) if len(s.strip()) >= 25 and not re.search(r"\[\d+\]", s)]
+    if not uncited_indices:
+        return text
+
+    def _tokens(s: str) -> set[str]:
+        return {
+            t for t in re.findall(r"[a-z0-9]+", s.lower())
+            if len(t) >= 4 and t not in _REPAIR_STOPWORDS
+        }
+
+    ev_tokens = [_tokens(ev.get("text") or "") for ev in evidence]
+
+    sent_vecs: list[list[float]] = []
+    ev_vecs: list[list[float]] = []
+    if embedder is not None and not embedder.use_remote:
+        try:
+            sent_vecs = await embedder.embed_texts([sentences[i] for i in uncited_indices])
+            ev_vecs = await embedder.embed_texts([(ev.get("text") or "")[:900] for ev in evidence])
+        except Exception:
+            sent_vecs, ev_vecs = [], []
+
+    for pos, sent_idx in enumerate(uncited_indices):
+        sent = sentences[sent_idx]
+        s_toks = _tokens(sent)
+        if len(s_toks) < 3:
+            continue
+
+        scored: list[tuple[float, int, int]] = []
+        for ev_idx, e_toks in enumerate(ev_tokens):
+            overlap = len(s_toks & e_toks)
+            lex_ratio = overlap / max(1, len(s_toks))
+            sem = cosine_similarity(sent_vecs[pos], ev_vecs[ev_idx]) if sent_vecs and ev_vecs else lex_ratio
+            combined = 0.6 * sem + 0.4 * lex_ratio
+            scored.append((combined, overlap, ev_idx + 1))
+
+        scored.sort(reverse=True)
+        best_score, best_overlap, best_id = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        margin = best_score - second_score
+
+        if (best_overlap >= 3 and best_score >= 0.44 and margin >= 0.06) or (
+            best_overlap >= 5 and best_score >= 0.36
+        ):
+            stripped = sent.rstrip()
+            if stripped.endswith((".", "!", "?")):
+                sentences[sent_idx] = f"{stripped[:-1]} [{best_id}]{stripped[-1]}"
+            else:
+                sentences[sent_idx] = f"{stripped} [{best_id}]"
+
+    return " ".join(sentences)
+
+
+def collect_report_citation_numbers(
+    exec_summary: str, answer: str, sf: dict[str, Any]
+) -> list[int]:
+    """Collect all [n] citation numbers across every section of the report."""
+    texts: list[str] = [exec_summary or "", answer or ""]
+    for key in ("key_findings", "research_gaps", "limitations", "common_conclusions", "conflicting_findings"):
+        texts.extend(normalize_str_list(sf.get(key)))
+    for row in normalize_dict_list(sf.get("comparison")):
+        for v in row.values():
+            if v is not None:
+                texts.append(str(v))
+    joined = normalize_bracketed_citations("\n".join(texts))
+    return sorted({int(m) for m in re.findall(r"\[(\d+)\]", joined)})
+
+
+def remap_citations_in_text(text: str, mapping: dict[int, int]) -> str:
+    """Normalize grouped citations and remap old indices to contiguous 1..M indices, stripping invalid ones."""
+    if not text:
+        return ""
+    norm = normalize_bracketed_citations(text)
+
+    def _repl(match: re.Match[str]) -> str:
+        old = int(match.group(1))
+        if old in mapping:
+            return f"[{mapping[old]}]"
+        return ""
+
+    replaced = re.sub(r"\[(\d+)\]", _repl, norm)
+    return re.sub(r" {2,}", " ", replaced).strip()
 
 
 class ResearchOrchestrator:
@@ -109,9 +273,26 @@ class ResearchOrchestrator:
         try:
             out = await fn()
             elapsed = time.perf_counter() - t0
-            self._record_execution(state["session_id"], agent_name, "completed", elapsed=elapsed, detail=out.get("_detail"))
+            detail = dict(out.get("_detail") or {})
+            if hasattr(self.llm, "last_execution_meta"):
+                meta = self.llm.last_execution_meta()
+                if meta.get("provider"):
+                    detail["llm_provider"] = meta["provider"]
+                    detail["llm_model"] = meta["model"]
+                if meta.get("fallback_from"):
+                    detail["fallback_from"] = meta["fallback_from"]
+            self._record_execution(state["session_id"], agent_name, "completed", elapsed=elapsed, detail=detail)
             if emit:
-                await emit({"type": "agent_completed", "agent": agent_name, "elapsed": round(elapsed, 2)})
+                await emit(
+                    {
+                        "type": "agent_completed",
+                        "agent": agent_name,
+                        "elapsed": round(elapsed, 2),
+                        "provider": detail.get("llm_provider"),
+                        "model": detail.get("llm_model"),
+                        "fallback_from": detail.get("fallback_from"),
+                    }
+                )
             out.pop("_detail", None)
             merged = {**state, **out}
             self._save_checkpoint(state["session_id"], merged, failed_node=None)
@@ -149,7 +330,7 @@ class ResearchOrchestrator:
                     user_prompt=f"Research question: {query}",
                     max_tokens=1024,
                 )
-                queries = [q for q in (q_data.get("queries") or [query]) if isinstance(q, str) and q.strip()][:2]
+                queries = [q for q in normalize_str_list(q_data.get("queries") or [query]) if q][:2]
                 if query not in queries:
                     queries.insert(0, query)
 
@@ -342,6 +523,9 @@ class ResearchOrchestrator:
                         "year": it.year,
                         "page_number": it.page_number,
                         "url": it.url,
+                        "doi": it.doi,
+                        "source": it.source,
+                        "external_id": it.external_id,
                         "text": it.text,
                         "score": it.score,
                     }
@@ -381,7 +565,17 @@ class ResearchOrchestrator:
                     user_prompt=f"Research question: {state['query']}\n\nEvidence:\n{ev_text}",
                     max_tokens=2048,
                 )
-                return {"critical_analysis": analysis, "_detail": {"comparison_rows": len(analysis.get("comparison") or [])}}
+                normalized_crit = {
+                    "common_conclusions": normalize_str_list(analysis.get("common_conclusions")),
+                    "conflicting_findings": normalize_str_list(analysis.get("conflicting_findings")),
+                    "research_gaps": normalize_str_list(analysis.get("research_gaps")),
+                    "limitations": normalize_str_list(analysis.get("limitations")),
+                    "comparison": normalize_dict_list(analysis.get("comparison")),
+                }
+                return {
+                    "critical_analysis": normalized_crit,
+                    "_detail": {"comparison_rows": len(normalized_crit["comparison"])},
+                }
 
             return await self._run_agent(
                 state, "critical_analysis", "Comparing findings across sources", emit, _work
@@ -416,8 +610,13 @@ class ResearchOrchestrator:
                     system_prompt=(
                         f"{UNTRUSTED_SYSTEM_PREAMBLE}\n\n"
                         "You are the Synthesis Agent. Synthesize a rigorous, citation-backed answer using ONLY the provided "
-                        "<untrusted_source> excerpts and critical analysis. Cite sources inline as [1], [2], etc. matching "
-                        "the source id attributes. Every factual claim must have a citation. If evidence is limited, state that clearly.\n"
+                        "<untrusted_source> excerpts and critical analysis.\n"
+                        "CITATION RULES (MANDATORY):\n"
+                        "- Every factual sentence in executive_summary, final_answer, and key_findings MUST include inline bracketed "
+                        "citations like [1] or [2] matching the <untrusted_source id=\"...\"> numbers.\n"
+                        '- Example: "Dense retrieval improves factual grounding [1], while reranking reduces false positives [2]."\n'
+                        "- Also populate cited_numbers with all source IDs used (e.g. [1, 2]).\n"
+                        "- Never invent citation numbers outside the provided sources. If evidence is limited, state that clearly.\n"
                         "Return strict JSON with keys:\n"
                         '{"executive_summary": str, "final_answer": str, "key_findings": [str], '
                         '"research_gaps": [str], "limitations": [str], "cited_numbers": [int]}'
@@ -429,21 +628,31 @@ class ResearchOrchestrator:
                     ),
                     max_tokens=4096,
                 )
-                answer = synth.get("final_answer") or ""
-                found_nums = sorted({int(m) for m in re.findall(r"\[(\d+)\]", answer) if 1 <= int(m) <= len(evidence)})
-                if not found_nums and synth.get("cited_numbers"):
-                    found_nums = [int(n) for n in synth["cited_numbers"] if isinstance(n, int) and 1 <= n <= len(evidence)]
+                exec_summary = normalize_str(synth.get("executive_summary"))
+                answer = normalize_str(synth.get("final_answer"))
+                key_findings = normalize_str_list(synth.get("key_findings"))
+
+                # Repair missing inline citations ONLY when supporting evidence is unambiguous
+                answer = await repair_unambiguous_citations(answer, evidence, embedder=self.embedder)
+                exec_summary = await repair_unambiguous_citations(exec_summary, evidence, embedder=self.embedder)
+
+                combined_for_cites = "\n".join([exec_summary, answer, *key_findings])
+                found_nums = sorted(
+                    {int(m) for m in re.findall(r"\[(\d+)\]", combined_for_cites) if 1 <= int(m) <= len(evidence)}
+                )
+                if not found_nums and synth.get("cited_numbers") is not None:
+                    found_nums = normalize_cited_numbers(synth.get("cited_numbers"), len(evidence))
 
                 structured = {
-                    "key_findings": synth.get("key_findings") or [],
-                    "comparison": crit.get("comparison") or [],
-                    "common_conclusions": crit.get("common_conclusions") or [],
-                    "conflicting_findings": crit.get("conflicting_findings") or [],
-                    "research_gaps": synth.get("research_gaps") or crit.get("research_gaps") or [],
-                    "limitations": synth.get("limitations") or crit.get("limitations") or [],
+                    "key_findings": key_findings,
+                    "comparison": normalize_dict_list(crit.get("comparison")),
+                    "common_conclusions": normalize_str_list(crit.get("common_conclusions")),
+                    "conflicting_findings": normalize_str_list(crit.get("conflicting_findings")),
+                    "research_gaps": normalize_str_list(synth.get("research_gaps")) or normalize_str_list(crit.get("research_gaps")),
+                    "limitations": normalize_str_list(synth.get("limitations")) or normalize_str_list(crit.get("limitations")),
                 }
                 return {
-                    "executive_summary": synth.get("executive_summary") or "",
+                    "executive_summary": exec_summary,
                     "final_answer": answer,
                     "structured_findings": structured,
                     "cited_numbers": found_nums,
@@ -464,15 +673,9 @@ class ResearchOrchestrator:
                         "verified_citations": [],
                     }
 
+                exec_summary = state.get("executive_summary") or ""
                 sf = state.get("structured_findings") or {}
-                combined_text = "\n".join(
-                    [
-                        state.get("executive_summary") or "",
-                        answer,
-                        *(sf.get("key_findings") or []),
-                    ]
-                )
-                raw_nums = sorted({int(m) for m in re.findall(r"\[(\d+)\]", combined_text)})
+                raw_nums = collect_report_citation_numbers(exec_summary, answer, sf)
                 invalid_nums = [n for n in raw_nums if n < 1 or n > len(evidence)]
                 valid_nums = [n for n in raw_nums if 1 <= n <= len(evidence)]
 
@@ -481,55 +684,106 @@ class ResearchOrchestrator:
                     system_prompt=(
                         f"{UNTRUSTED_SYSTEM_PREAMBLE}\n\n"
                         "You are the Verification Agent. Audit the synthesized answer against the retrieved evidence. "
-                        "Check that claims are supported by the cited <untrusted_source> excerpts and no citations are fabricated. "
+                        "Check that claims and numerical metrics are supported by the cited <untrusted_source> excerpts and no citations are fabricated. "
                         'Return JSON: {"passed": bool, "status": "verified"|"partially_verified"|"needs_revision", '
                         '"unsupported_claims": [str], "feedback": str}.'
                     ),
-                    user_prompt=f"Synthesized answer:\n{answer}\n\nEvidence:\n{ev_text}",
+                    user_prompt=f"Executive Summary:\n{exec_summary}\n\nSynthesized answer:\n{answer}\n\nEvidence:\n{ev_text}",
                     max_tokens=1800,
                 )
 
-                passed = bool(ver.get("passed", True)) and not invalid_nums and bool(valid_nums)
-                feedback = ver.get("feedback") or ""
+                raw_passed = ver.get("passed", True)
+                if isinstance(raw_passed, str):
+                    raw_passed = raw_passed.strip().lower() in ("true", "yes", "1")
+                llm_unsupported = normalize_str_list(ver.get("unsupported_claims"))
+                num_check_text = normalize_bracketed_citations(
+                    "\n".join([exec_summary, answer, *normalize_str_list(sf.get("key_findings"))])
+                )
+                num_flags = find_unsupported_numerical_claims(num_check_text, evidence)
+                unsupported_claims = num_flags + [u for u in llm_unsupported if u not in num_flags]
+
+                passed = bool(raw_passed) and not invalid_nums and bool(valid_nums) and not unsupported_claims
+                feedback = normalize_str(ver.get("feedback"))
                 if invalid_nums:
-                    feedback = f"Invalid citation numbers {invalid_nums} outside 1..{len(evidence)}. {feedback}"
+                    feedback = f"Invalid citation numbers {invalid_nums} outside 1..{len(evidence)}. Remove or replace them. {feedback}"
                 if not valid_nums:
-                    feedback = f"Answer must cite at least one valid source [1..{len(evidence)}]. {feedback}"
+                    feedback = f"Answer must cite at least one valid source [1..{len(evidence)}] inline. {feedback}"
+                if unsupported_claims:
+                    feedback = f"Unsupported claims detected: {unsupported_claims}. Ground them with [n] or qualify/remove them. {feedback}"
 
                 retry_count = state.get("retry_count", 0)
                 if not passed and retry_count < self.settings.max_verification_retries:
                     return {
                         "verification_passed": False,
                         "verification_status": "needs_revision",
-                        "verification_feedback": feedback,
+                        "verification_feedback": feedback.strip(),
                         "retry_count": retry_count + 1,
                         "_detail": {"passed": False, "retry": retry_count + 1},
                     }
 
+                # Build contiguous 1..M citation mapping deduplicated by ref_id so every [n] across ALL sections resolves
+                old_to_new: dict[int, int] = {}
+                ref_to_new: dict[str, int] = {}
                 citations = []
-                for num in valid_nums:
-                    ev = evidence[num - 1]
+                for old_num in valid_nums:
+                    ev = evidence[old_num - 1]
+                    ref_key = str(ev.get("ref_id") or f"idx:{old_num}")
+                    if ref_key in ref_to_new:
+                        old_to_new[old_num] = ref_to_new[ref_key]
+                        continue
+                    new_num = len(citations) + 1
+                    ref_to_new[ref_key] = new_num
+                    old_to_new[old_num] = new_num
                     has_page = ev.get("page_number") is not None
                     citations.append(
                         {
-                            "number": num,
+                            "number": new_num,
                             "paper_id": ev.get("paper_id"),
                             "document_id": ev.get("document_id"),
                             "page_number": ev.get("page_number"),
-                            "supporting_text": ev.get("text", "")[:600],
+                            "supporting_text": (ev.get("text") or "")[:600],
                             "title": ev.get("title", ""),
                             "authors": ev.get("authors") or [],
                             "year": ev.get("year"),
                             "url": ev.get("url"),
+                            "doi": ev.get("doi"),
+                            "source": ev.get("source"),
+                            "external_id": ev.get("external_id"),
                             "verified": bool(passed and not invalid_nums and has_page),
                         }
                     )
 
-                final_status = "verified" if passed else "partially_verified"
+                cleaned_exec = remap_citations_in_text(exec_summary, old_to_new)
+                cleaned_answer = remap_citations_in_text(answer, old_to_new)
+                updated_sf = {
+                    "key_findings": [remap_citations_in_text(x, old_to_new) for x in normalize_str_list(sf.get("key_findings"))],
+                    "common_conclusions": [remap_citations_in_text(x, old_to_new) for x in normalize_str_list(sf.get("common_conclusions"))],
+                    "conflicting_findings": [remap_citations_in_text(x, old_to_new) for x in normalize_str_list(sf.get("conflicting_findings"))],
+                    "research_gaps": [remap_citations_in_text(x, old_to_new) for x in normalize_str_list(sf.get("research_gaps"))],
+                    "limitations": [remap_citations_in_text(x, old_to_new) for x in normalize_str_list(sf.get("limitations"))],
+                    "comparison": [
+                        {k: remap_citations_in_text(str(v), old_to_new) if v is not None else "" for k, v in row.items()}
+                        for row in normalize_dict_list(sf.get("comparison"))
+                    ],
+                }
+                if unsupported_claims:
+                    updated_sf["unsupported_claims"] = [remap_citations_in_text(u, old_to_new) for u in unsupported_claims]
+
+                has_page_verified = any(c["verified"] for c in citations)
+                if not citations:
+                    final_status = "unverified"
+                elif passed and has_page_verified:
+                    final_status = "verified"
+                else:
+                    final_status = "partially_verified"
+
                 return {
+                    "executive_summary": cleaned_exec,
+                    "final_answer": cleaned_answer,
+                    "structured_findings": updated_sf,
                     "verification_passed": True,
                     "verification_status": final_status,
-                    "verification_feedback": feedback,
+                    "verification_feedback": feedback.strip(),
                     "verified_citations": citations,
                     "_detail": {"status": final_status, "citations": len(citations)},
                 }

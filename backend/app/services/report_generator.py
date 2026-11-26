@@ -66,6 +66,13 @@ def build_markdown_report(
             lines.append(f"- {l}")
         lines.append("")
 
+    unsupported = structured_findings.get("unsupported_claims") or []
+    if unsupported:
+        lines.append("## Flagged Unsupported or Unverified Claims")
+        for u in unsupported:
+            lines.append(f"- {u}")
+        lines.append("")
+
     if citations:
         lines.append("## Citations")
         for c in citations:
@@ -73,16 +80,22 @@ def build_markdown_report(
             yr = c.get("year") or "n.d."
             pg = f"p. {c['page_number']}" if c.get("page_number") else "Abstract/Metadata (not page-verified)"
             badge = "Page-Verified" if c.get("verified") and c.get("page_number") else "Metadata/Unverified Page"
+            ident = ""
+            if c.get("doi"):
+                ident = f" — DOI: {c['doi']}"
+            elif c.get("source") == "arxiv" and c.get("external_id"):
+                ident = f" — arXiv:{c['external_id']}"
             url = f" ({c['url']})" if c.get("url") else ""
-            lines.append(f"- [{c['number']}] {c.get('title', 'Untitled')} — {authors} — {yr} — {pg} [{badge}]{url}")
+            lines.append(f"- [{c['number']}] {c.get('title', 'Untitled')} — {authors} — {yr} — {pg}{ident} [{badge}]{url}")
         lines.append("")
 
     if papers:
         lines.append("## Discovered Sources")
         for p in papers:
             authors = ", ".join((p.get("authors") or [])[:3]) or "Unknown"
+            lvl = p.get("content_level") or "metadata"
             lines.append(
-                f"- **{p.get('title')}** ({p.get('publication_year') or 'n.d.'}, {p.get('source')}) — {authors}"
+                f"- **{p.get('title')}** ({p.get('publication_year') or 'n.d.'}, {p.get('source')}, {lvl}) — {authors}"
             )
         lines.append("")
 

@@ -15,7 +15,7 @@ from app.core.rate_limit import SlidingWindowLimiter
 from app.database.session import make_engine, make_session_factory
 from app.rag.embeddings import EmbeddingService
 from app.rag.vector_store import ChromaVectorStore, VectorStore
-from app.services.llm import LLMClient, LLMConfig
+from app.services.llm import LLMClient, LLMProviderManager
 from app.workflows.research_graph import ResearchOrchestrator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -55,19 +55,7 @@ def create_app(
         local_dim=s.local_embedding_dim,
     )
     vs = vector_store or ChromaVectorStore(persist_dir=s.chroma_path)
-    llm = llm_client or LLMClient(
-        LLMConfig(
-            provider=s.llm_provider,
-            api_key=s.llm_api_key,
-            base_url=s.llm_base_url,
-            model=s.llm_model,
-            timeout_seconds=s.llm_timeout_seconds,
-            max_retries=s.llm_max_retries,
-            base_backoff_seconds=s.llm_base_backoff_seconds,
-            max_backoff_seconds=s.llm_max_backoff_seconds,
-            rpm_limit=s.llm_rpm_limit,
-        )
-    )
+    llm = llm_client or LLMProviderManager.from_settings(s)
 
     app.state.settings = s
     app.state.engine = engine
