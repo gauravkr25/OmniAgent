@@ -1,4 +1,6 @@
 """Document ingestion & source-aware semantic retrieval with strict user isolation."""
+import hashlib
+import logging
 import os
 import re
 import uuid
@@ -8,7 +10,14 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+logger = logging.getLogger(__name__)
+
 from app.core.config import Settings
+from app.document_processing.media_processor import (
+    SUPPORTED_EXTENSIONS,
+    extract_any_document,
+    get_file_category,
+)
 from app.document_processing.pdf_processor import (
     PDFValidationError,
     extract_pdf,
@@ -33,19 +42,57 @@ class EvidenceItem:
     text: str
     score: float
     doi: str | None = None
+    arxiv_id: str | None = None
+    venue: str | None = None
+    publication_type: str = "unknown"
+    is_peer_reviewed: bool | None = None
     source: str | None = None
     external_id: str | None = None
+    evidence_origin: str = "session_paper"
+    validation_status: str = "unverified"
 
 
 def sanitize_filename(name: str) -> str:
     base = os.path.basename(name or "document.pdf")
     clean = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
-    if not clean.lower().endswith(".pdf"):
+    ext = Path(clean).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
         clean = f"{clean or 'document'}.pdf"
     return clean[:120]
 
 
-async def ingest_uploaded_pdf(
+def _find_duplicate_document(
+    db: Session,
+    user_id: uuid.UUID,
+    safe_name: str,
+    data: bytes,
+) -> Document | None:
+    """Return an existing ready Document if the user already uploaded identical content with the same filename."""
+    candidates = db.scalars(
+        select(Document)
+        .where(
+            Document.user_id == user_id,
+            Document.filename == safe_name,
+            Document.processing_status == "ready",
+            Document.size_bytes == len(data),
+        )
+        .order_by(Document.uploaded_at.desc())
+    ).all()
+    if not candidates:
+        return None
+    target_hash = hashlib.sha256(data).hexdigest()
+    for cand in candidates:
+        p = Path(cand.storage_path)
+        if p.is_file():
+            try:
+                if hashlib.sha256(p.read_bytes()).hexdigest() == target_hash:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+async def ingest_uploaded_document(
     db: Session,
     settings: Settings,
     embedder: EmbeddingService,
@@ -55,6 +102,19 @@ async def ingest_uploaded_pdf(
     data: bytes,
 ) -> Document:
     safe_name = sanitize_filename(filename)
+    file_category = get_file_category(safe_name)
+
+    existing_dup = _find_duplicate_document(db, user_id, safe_name, data)
+    if existing_dup is not None:
+        logger.info(
+            "Duplicate upload detected for user=%s filename=%s; reusing document_id=%s",
+            user_id,
+            safe_name,
+            existing_dup.id,
+        )
+        setattr(existing_dup, "is_duplicate", True)
+        return existing_dup
+
     user_dir = Path(settings.upload_dir) / str(user_id)
     user_dir.mkdir(parents=True, exist_ok=True)
     doc_id = uuid.uuid4()
@@ -72,7 +132,7 @@ async def ingest_uploaded_pdf(
     db.commit()
 
     try:
-        extracted = extract_pdf(data, max_mb=settings.max_upload_mb, max_pages=settings.max_pdf_pages)
+        extracted = await extract_any_document(data=data, filename=safe_name, settings=settings)
         storage_path.write_bytes(data)
 
         chunks = semantic_chunk_pages(
@@ -80,7 +140,7 @@ async def ingest_uploaded_pdf(
             use_semantic_boundaries=settings.semantic_chunking,
         )
         if not chunks:
-            raise PDFValidationError("No extractable text found in PDF.")
+            raise PDFValidationError(f"No extractable text found in uploaded {file_category} file.")
 
         embeddings = await embedder.embed_texts([c.text for c in chunks])
         records: list[VectorRecord] = []
@@ -106,6 +166,7 @@ async def ingest_uploaded_pdf(
                         "scope": "user_document",
                         "user_id": str(user_id),
                         "document_id": str(doc.id),
+                        "file_type": file_category,
                         "title": extracted.title or safe_name,
                         "authors": ", ".join(extracted.authors[:5]),
                         "year": extracted.publication_year or 0,
@@ -125,13 +186,25 @@ async def ingest_uploaded_pdf(
         doc.processing_status = "ready"
         db.commit()
         db.refresh(doc)
+        setattr(doc, "is_duplicate", False)
         return doc
     except Exception as exc:
+        logger.warning(
+            "Document ingestion failed for user=%s filename=%s (%s): %s",
+            user_id,
+            safe_name,
+            type(exc).__name__,
+            exc,
+        )
         doc.processing_status = "failed"
         doc.error_message = str(exc)
         db.commit()
         db.refresh(doc)
         raise
+
+
+# Backward-compatible alias for existing callers and tests
+ingest_uploaded_pdf = ingest_uploaded_document
 
 
 async def ingest_paper_content(
@@ -232,11 +305,14 @@ def _to_evidence(chunk: RetrievedChunk, paper_map: dict[str, ResearchPaper], doc
             url=None,
             text=chunk.text,
             score=round(chunk.score, 4),
+            evidence_origin="uploaded_document",
+            validation_status="uploaded_document",
         )
     paper_id = str(meta.get("paper_id", ""))
     paper = paper_map.get(paper_id)
     if not paper:
         return None
+    extra = paper.extra or {}
     return EvidenceItem(
         ref_id=chunk.id,
         source_type="paper",
@@ -250,8 +326,14 @@ def _to_evidence(chunk: RetrievedChunk, paper_map: dict[str, ResearchPaper], doc
         text=chunk.text,
         score=round(chunk.score, 4),
         doi=paper.doi,
+        arxiv_id=extra.get("arxiv_id"),
+        venue=extra.get("venue"),
+        publication_type=extra.get("publication_type") or ("preprint" if paper.source == "arxiv" else "unknown"),
+        is_peer_reviewed=extra.get("is_peer_reviewed"),
         source=paper.source,
         external_id=paper.external_id,
+        evidence_origin="session_paper",
+        validation_status=extra.get("validation_status") or "provider_metadata",
     )
 
 

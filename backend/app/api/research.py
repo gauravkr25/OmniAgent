@@ -20,17 +20,26 @@ from app.models import (
     SessionPaper,
     User,
 )
+from app.research.sources import discover_papers
 from app.schemas import (
     AgentExecutionOut,
     AnalyticsOut,
     CitationOut,
+    DiscoveredPaperOut,
+    DiscoveryResponseOut,
     PaperOut,
+    ProviderStatusOut,
     ResearchHistoryItem,
     ResearchQueryRequest,
     ResearchResultOut,
     ResearchSessionOut,
 )
-from app.services.report_generator import build_pdf_report
+from app.services.report_generator import (
+    build_ieee_bibtex,
+    build_ieee_latex,
+    build_ieee_pdf,
+    build_pdf_report,
+)
 
 router = APIRouter(prefix="/api/research", tags=["research"])
 
@@ -57,14 +66,53 @@ def _serialize_papers(db: Session, session_id: uuid.UUID) -> list[PaperOut]:
                 paper_url=paper.paper_url,
                 pdf_url=paper.pdf_url,
                 doi=paper.doi,
+                arxiv_id=extra.get("arxiv_id"),
                 relevance_score=link.relevance_score,
                 content_level=link.content_level,
                 analyzed=link.analyzed,
                 citation_count=extra.get("citation_count"),
                 venue=extra.get("venue"),
+                publication_type=extra.get("publication_type") or ("preprint" if paper.source == "arxiv" else "unknown"),
+                is_peer_reviewed=extra.get("is_peer_reviewed"),
+                validation_status=extra.get("validation_status") or "provider_metadata",
+                all_sources=extra.get("all_sources") or [paper.source],
             )
         )
     return out
+
+
+def _enrich_session_citations(db: Session, sess: ResearchSession) -> tuple[list[dict], list[dict]]:
+    """Build enriched citation & approved paper dicts for IEEE PDF, LaTeX, and BibTeX exports."""
+    papers_out = _serialize_papers(db, sess.id)
+    paper_by_id = {str(p.id): p for p in papers_out}
+    papers_dicts = [p.model_dump(mode="json") for p in papers_out if p.validation_status != "rejected"]
+
+    cits_dicts: list[dict] = []
+    if sess.result:
+        for c in sorted(sess.result.citations, key=lambda x: x.number):
+            linked = paper_by_id.get(str(c.paper_id)) if c.paper_id else None
+            cits_dicts.append(
+                {
+                    "number": c.number,
+                    "paper_id": str(c.paper_id) if c.paper_id else None,
+                    "document_id": str(c.document_id) if c.document_id else None,
+                    "page_number": c.page_number,
+                    "supporting_text": c.supporting_text,
+                    "title": c.title,
+                    "authors": c.authors or (linked.authors if linked else []),
+                    "year": c.year or (linked.publication_year if linked else None),
+                    "url": c.url or (linked.paper_url if linked else None),
+                    "doi": linked.doi if linked else None,
+                    "arxiv_id": linked.arxiv_id if linked else None,
+                    "venue": linked.venue if linked else None,
+                    "publication_type": linked.publication_type if linked else "unknown",
+                    "is_peer_reviewed": linked.is_peer_reviewed if linked else None,
+                    "source": linked.source if linked else None,
+                    "external_id": linked.external_id if linked else None,
+                    "verified": bool(c.verified),
+                }
+            )
+    return cits_dicts, papers_dicts
 
 
 def _serialize_session(db: Session, sess: ResearchSession) -> ResearchSessionOut:
@@ -105,26 +153,32 @@ async def start_research(
 ):
     request.app.state.api_limiter.check(f"research:{current_user.id}:{client_ip(request)}")
 
-    if payload.research_mode in ("documents", "combined") and not payload.document_ids:
+    dedup_doc_ids = list(dict.fromkeys(payload.document_ids))
+
+    if payload.research_mode in ("documents", "combined") and not dedup_doc_ids:
         if payload.research_mode == "documents":
             raise HTTPException(status_code=400, detail="Select at least one uploaded document for document-based research.")
 
-    if payload.document_ids:
-        owned = db.scalars(
-            select(Document.id).where(
-                Document.id.in_(payload.document_ids),
+    if dedup_doc_ids:
+        owned_docs = db.scalars(
+            select(Document).where(
+                Document.id.in_(dedup_doc_ids),
                 Document.user_id == current_user.id,
             )
         ).all()
-        if len(owned) != len(set(payload.document_ids)):
-            raise HTTPException(status_code=403, detail="One or more selected documents do not belong to you.")
+        if len(owned_docs) != len(dedup_doc_ids):
+            raise HTTPException(status_code=403, detail="One or more selected documents do not belong to you or were deleted.")
+        not_ready = [d for d in owned_docs if d.processing_status != "ready"]
+        if not_ready:
+            details = "; ".join(f"{d.filename} ({d.processing_status}: {d.error_message or 'not indexed'})" for d in not_ready)
+            raise HTTPException(status_code=400, detail=f"Selected file(s) are not ready for research: {details}")
 
     sess = ResearchSession(
         user_id=current_user.id,
         query=payload.query.strip(),
         research_mode=payload.research_mode,
         status="pending",
-        document_ids=[str(d) for d in payload.document_ids],
+        document_ids=[str(d) for d in dedup_doc_ids],
     )
     db.add(sess)
     db.commit()
@@ -185,6 +239,58 @@ async def resume_research(
         task.add_done_callback(request.app.state.background_tasks.discard)
 
     return _serialize_session(db, sess)
+
+
+@router.get("/discover", response_model=DiscoveryResponseOut)
+async def discover_external_literature(
+    q: str = Query(min_length=3, max_length=500),
+    max_papers: int = Query(default=10, ge=1, le=30),
+    providers: str | None = Query(default=None),
+    verify_dois: bool = Query(default=False),
+    request: Request = None,
+    current_user: User = Depends(get_current_user),
+):
+    """Search external scholarly repositories (arXiv, Crossref, OpenAlex, Semantic Scholar) directly."""
+    provider_list = (
+        [p.strip().lower() for p in providers.split(",") if p.strip()] if providers else None
+    )
+    report = await discover_papers(
+        query=q.strip(),
+        settings=request.app.state.settings,
+        providers=provider_list,
+        max_results_per_provider=max(6, min(12, max_papers)),
+        max_papers=max_papers,
+        verify_dois_online=verify_dois,
+    )
+    return DiscoveryResponseOut(
+        query=report.query,
+        total_raw=report.total_raw,
+        total_deduped=report.total_deduped,
+        returned=len(report.papers),
+        providers=[ProviderStatusOut(**ps) for ps in report.provider_statuses],
+        papers=[
+            DiscoveredPaperOut(
+                title=p.title,
+                authors=p.authors,
+                year=p.publication_year,
+                abstract=p.abstract,
+                doi=p.doi,
+                arxiv_id=p.arxiv_id,
+                venue=p.venue,
+                publication_type=p.publication_type,
+                is_peer_reviewed=p.is_peer_reviewed,
+                peer_review_status=p.peer_review_label,
+                validation_status=p.validation_status,
+                url=p.paper_url,
+                pdf_url=p.pdf_url,
+                source=p.source,
+                all_sources=p.all_sources,
+                citation_count=p.citation_count,
+                relevance_score=p.relevance_score,
+            )
+            for p in report.papers
+        ],
+    )
 
 
 @router.get("/history", response_model=list[ResearchHistoryItem])
@@ -321,7 +427,7 @@ def get_research_sources(
 @router.get("/{research_id}/report")
 def get_research_report(
     research_id: uuid.UUID,
-    format: str = Query(default="markdown", pattern="^(pdf|markdown|json)$"),
+    format: str = Query(default="markdown", pattern="^(pdf|ieee_pdf|latex|bibtex|markdown|json)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -342,11 +448,46 @@ def get_research_report(
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="omniagent-report-{sess.id}.md"'},
         )
-    pdf_bytes = build_pdf_report(sess.result.report_markdown, title=f"OmniAgent - {sess.query[:60]}")
+
+    cits_dicts, papers_dicts = _enrich_session_citations(db, sess)
+    if format == "latex":
+        tex = build_ieee_latex(
+            query=sess.query,
+            research_mode=sess.research_mode,
+            executive_summary=sess.result.executive_summary,
+            final_answer=sess.result.final_answer,
+            structured_findings=sess.result.structured_findings or {},
+            citations=cits_dicts,
+            papers=papers_dicts,
+            verification_status=sess.result.verification_status,
+        )
+        return Response(
+            content=tex,
+            media_type="application/x-tex; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.tex"'},
+        )
+    if format == "bibtex":
+        bib = build_ieee_bibtex(cits_dicts)
+        return Response(
+            content=bib,
+            media_type="application/x-bibtex; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.bib"'},
+        )
+
+    pdf_bytes = build_ieee_pdf(
+        query=sess.query,
+        research_mode=sess.research_mode,
+        executive_summary=sess.result.executive_summary,
+        final_answer=sess.result.final_answer,
+        structured_findings=sess.result.structured_findings or {},
+        citations=cits_dicts,
+        papers=papers_dicts,
+        verification_status=sess.result.verification_status,
+    )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="omniagent-report-{sess.id}.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.pdf"'},
     )
 
 

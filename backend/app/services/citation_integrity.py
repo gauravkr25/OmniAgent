@@ -28,6 +28,12 @@ def strip_stale_citation_markers(text: str) -> str:
     return re.sub(r" {2,}", " ", cleaned).strip()
 
 
+URL_OR_ID_RE = re.compile(
+    r"(?:https?://\S+|10\.\d{4,9}/\S+|arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?)",
+    flags=re.IGNORECASE,
+)
+
+
 def find_unsupported_numerical_claims(answer: str, evidence: list[dict[str, Any]]) -> list[str]:
     """Flag sentences whose cited [n] excerpt does not contain the asserted decimal/percentage metrics."""
     flagged: list[str] = []
@@ -37,15 +43,18 @@ def find_unsupported_numerical_claims(answer: str, evidence: list[dict[str, Any]
         valid_cites = [n for n in cites if 1 <= n <= len(evidence)]
         if not valid_cites:
             continue
-        # Check non-trivial numbers (decimals, percentages, or >= 10) excluding citation brackets
-        sent_no_cites = STALE_CITE_RE.sub("", sent)
+        # Strip citations, URLs, DOIs, and arXiv IDs before checking quantitative metrics
+        sent_clean = URL_OR_ID_RE.sub("", STALE_CITE_RE.sub("", sent))
         metrics = [
-            m for m in NUM_METRIC_RE.findall(sent_no_cites)
+            m for m in NUM_METRIC_RE.findall(sent_clean)
             if "." in m or "%" in m or (m.isdigit() and int(m) >= 10 and not (1900 <= int(m) <= 2100))
         ]
         if not metrics:
             continue
-        combined_ev = " ".join((evidence[n - 1].get("text") or "") for n in valid_cites)
+        combined_ev = " ".join(
+            f"{evidence[n - 1].get('text') or ''} {evidence[n - 1].get('doi') or ''} {evidence[n - 1].get('arxiv_id') or ''} {evidence[n - 1].get('url') or ''}"
+            for n in valid_cites
+        )
         missing = [m for m in metrics if m.rstrip("%") not in combined_ev]
         if missing:
             flagged.append(
@@ -73,6 +82,18 @@ async def verify_followup_answer(
     raw_nums = sorted({int(m) for m in re.findall(r"\[(\d+)\]", cleaned_answer)})
     invalid_nums = [n for n in raw_nums if n < 1 or n > len(evidence)]
     valid_nums = [n for n in raw_nums if 1 <= n <= len(evidence)]
+
+    # Also detect unambiguous live-API citations matched by exact URL, DOI, or arXiv ID (e.g. inside Markdown tables)
+    answer_lower = cleaned_answer.lower()
+    for idx, ev in enumerate(evidence, start=1):
+        if idx in valid_nums or ev.get("evidence_origin") != "live_academic_api":
+            continue
+        url = (ev.get("url") or "").strip().lower()
+        doi = (ev.get("doi") or "").strip().lower()
+        aid = (ev.get("arxiv_id") or "").strip().lower()
+        if (url and url in answer_lower) or (doi and doi in answer_lower) or (aid and aid in answer_lower):
+            valid_nums.append(idx)
+    valid_nums = sorted(set(valid_nums))
 
     if invalid_nums:
         bad_pat = re.compile(r"\[(?:" + "|".join(str(n) for n in invalid_nums) + r")\]")
@@ -114,6 +135,7 @@ async def verify_followup_answer(
     for num in valid_nums:
         ev = evidence[num - 1]
         has_page = ev.get("page_number") is not None
+        is_live_api = ev.get("evidence_origin") == "live_academic_api"
         citations.append(
             {
                 "number": num,
@@ -126,10 +148,16 @@ async def verify_followup_answer(
                 "page_number": ev.get("page_number"),
                 "url": ev.get("url"),
                 "doi": ev.get("doi"),
+                "arxiv_id": ev.get("arxiv_id"),
+                "venue": ev.get("venue"),
+                "peer_review_status": ev.get("peer_review_status"),
+                "evidence_origin": ev.get("evidence_origin") or (
+                    "uploaded_document" if ev.get("document_id") else "session_paper"
+                ),
                 "source": ev.get("source"),
                 "external_id": ev.get("external_id"),
                 "supporting_text": (ev.get("text") or "")[:600],
-                "verified": bool(passed and has_page),
+                "verified": bool(passed and (has_page or is_live_api)),
             }
         )
 

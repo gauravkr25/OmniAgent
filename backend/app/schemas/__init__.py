@@ -31,7 +31,7 @@ class AuthResponse(BaseModel):
 
 
 class ResearchQueryRequest(BaseModel):
-    query: str = Field(min_length=3, max_length=4000)
+    query: str = Field(min_length=3, max_length=12000)
     research_mode: Literal["autonomous", "documents", "combined"] = "autonomous"
     document_ids: list[UUID] = Field(default_factory=list)
     max_papers: int = Field(default=5, ge=1, le=12)
@@ -48,11 +48,55 @@ class PaperOut(BaseModel):
     paper_url: str | None = None
     pdf_url: str | None = None
     doi: str | None = None
+    arxiv_id: str | None = None
     relevance_score: float = 0.0
     content_level: str = "metadata"
     analyzed: bool = False
     citation_count: int | None = None
     venue: str | None = None
+    publication_type: str = "unknown"
+    is_peer_reviewed: bool | None = None
+    validation_status: str = "provider_metadata"
+    all_sources: list[str] = Field(default_factory=list)
+
+
+class DiscoveredPaperOut(BaseModel):
+    title: str
+    authors: list[str]
+    year: int | None = None
+    abstract: str | None = None
+    doi: str | None = None
+    arxiv_id: str | None = None
+    venue: str | None = None
+    publication_type: str = "unknown"
+    is_peer_reviewed: bool | None = None
+    peer_review_status: str = "unknown"
+    validation_status: str = "provider_metadata"
+    url: str | None = None
+    pdf_url: str | None = None
+    source: str
+    all_sources: list[str] = Field(default_factory=list)
+    citation_count: int | None = None
+    relevance_score: float = 0.0
+
+
+class ProviderStatusOut(BaseModel):
+    provider: str
+    status: str
+    count: int
+    cached: bool = False
+    latency_ms: float = 0.0
+    http_status: int | None = None
+    error: str | None = None
+
+
+class DiscoveryResponseOut(BaseModel):
+    query: str
+    total_raw: int
+    total_deduped: int
+    returned: int
+    providers: list[ProviderStatusOut] = Field(default_factory=list)
+    papers: list[DiscoveredPaperOut] = Field(default_factory=list)
 
 
 class CitationOut(BaseModel):
@@ -130,6 +174,7 @@ class DocumentOut(BaseModel):
     chunk_count: int
     size_bytes: int
     uploaded_at: datetime
+    is_duplicate: bool = False
 
 
 class ChatMessageRequest(BaseModel):
@@ -149,7 +194,7 @@ class ChatMessageOut(BaseModel):
 
 class ReportGenerateRequest(BaseModel):
     research_session_id: UUID
-    format: Literal["pdf", "markdown", "json"] = "pdf"
+    format: Literal["pdf", "ieee_pdf", "latex", "bibtex", "markdown", "json"] = "pdf"
 
 
 class AnalyticsOut(BaseModel):

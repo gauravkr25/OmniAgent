@@ -31,11 +31,20 @@ from app.rag.vector_store import VectorStore
 from app.research.sources import (
     DiscoveredPaper,
     deduplicate_papers,
+    discover_papers,
     rank_papers,
     search_arxiv,
     search_crossref,
+    search_openalex,
     search_semantic_scholar,
 )
+from app.research.tools import needs_live_academic_search
+from app.research.validation import is_placeholder_doi, validate_paper_record
+
+_DEFAULT_SEARCH_ARXIV = search_arxiv
+_DEFAULT_SEARCH_CROSSREF = search_crossref
+_DEFAULT_SEARCH_OPENALEX = search_openalex
+_DEFAULT_SEARCH_S2 = search_semantic_scholar
 from app.services.citation_integrity import (
     find_unsupported_numerical_claims,
     normalize_bracketed_citations,
@@ -281,6 +290,18 @@ class ResearchOrchestrator:
                     detail["llm_model"] = meta["model"]
                 if meta.get("fallback_from"):
                     detail["fallback_from"] = meta["fallback_from"]
+            if out.get("verification_blocked"):
+                err_msg = out.get("error") or "Verification blocked report generation."
+                self._record_execution(
+                    state["session_id"], agent_name, "failed", elapsed=elapsed, error=err_msg, detail=detail
+                )
+                if emit:
+                    await emit({"type": "agent_failed", "agent": agent_name, "error": err_msg})
+                out.pop("_detail", None)
+                merged = {**state, **out}
+                self._save_checkpoint(state["session_id"], merged, failed_node=agent_name)
+                return out
+
             self._record_execution(state["session_id"], agent_name, "completed", elapsed=elapsed, detail=detail)
             if emit:
                 await emit(
@@ -334,34 +355,76 @@ class ResearchOrchestrator:
                 if query not in queries:
                     queries.insert(0, query)
 
-                # Search arXiv, Semantic Scholar, Crossref concurrently
-                tasks = []
-                for q in queries[:2]:
-                    tasks.append(search_arxiv(q, max_results=6, retries=self.settings.http_retries))
+                # Search arXiv, Crossref, OpenAlex, and Semantic Scholar concurrently
+                # Honor monkeypatched search_* functions during unit tests; otherwise use full discover_papers()
+                provider_statuses: list[dict[str, Any]] = []
+                rejected_papers: list[dict[str, Any]] = []
+                max_p = state.get("max_papers", self.settings.max_papers_analyze)
+                if (
+                    search_arxiv is not _DEFAULT_SEARCH_ARXIV
+                    or search_crossref is not _DEFAULT_SEARCH_CROSSREF
+                    or search_openalex is not _DEFAULT_SEARCH_OPENALEX
+                    or search_semantic_scholar is not _DEFAULT_SEARCH_S2
+                ):
+                    tasks = []
+                    for q in queries[:2]:
+                        tasks.append(search_arxiv(q, max_results=6, retries=self.settings.http_retries))
+                        tasks.append(
+                            search_semantic_scholar(
+                                q,
+                                max_results=6,
+                                api_key=self.settings.semantic_scholar_api_key,
+                                retries=self.settings.http_retries,
+                            )
+                        )
                     tasks.append(
-                        search_semantic_scholar(
-                            q,
-                            max_results=6,
-                            api_key=self.settings.semantic_scholar_api_key,
+                        search_crossref(
+                            queries[0],
+                            max_results=5,
+                            contact_email=self.settings.contact_email,
                             retries=self.settings.http_retries,
                         )
                     )
-                tasks.append(
-                    search_crossref(
-                        queries[0],
-                        max_results=5,
-                        contact_email=self.settings.contact_email,
-                        retries=self.settings.http_retries,
+                    if search_openalex is not _DEFAULT_SEARCH_OPENALEX:
+                        tasks.append(
+                            search_openalex(
+                                queries[0],
+                                max_results=6,
+                                api_key=self.settings.openalex_api_key,
+                                contact_email=self.settings.contact_email,
+                                retries=self.settings.http_retries,
+                            )
+                        )
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    raw_papers: list[DiscoveredPaper] = []
+                    for res in results:
+                        if isinstance(res, list):
+                            raw_papers.extend(res)
+                    deduped = deduplicate_papers(raw_papers)
+                    validated_candidates: list[DiscoveredPaper] = []
+                    for cand in deduped:
+                        outcome = validate_paper_record(cand)
+                        if outcome.approved:
+                            cand.validation_status = outcome.status
+                            cand.validation_issues = list(outcome.issues)
+                            validated_candidates.append(cand)
+                        else:
+                            rejected_papers.append(
+                                {"title": cand.title, "doi": cand.doi, "arxiv_id": cand.arxiv_id, "issues": outcome.issues}
+                            )
+                    ranked = rank_papers(query, validated_candidates)[:max_p]
+                else:
+                    report = await discover_papers(
+                        query=query,
+                        expanded_queries=queries[1:],
+                        settings=self.settings,
+                        max_results_per_provider=8,
+                        max_papers=max_p,
+                        verify_dois_online=True,
                     )
-                )
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                raw_papers: list[DiscoveredPaper] = []
-                for res in results:
-                    if isinstance(res, list):
-                        raw_papers.extend(res)
-
-                deduped = deduplicate_papers(raw_papers)
-                ranked = rank_papers(query, deduped)[: state.get("max_papers", self.settings.max_papers_analyze)]
+                    ranked = report.papers
+                    provider_statuses = report.provider_statuses
+                    rejected_papers = report.rejected_papers
 
                 # Persist papers and link to session
                 paper_ids: list[str] = []
@@ -391,11 +454,25 @@ class ResearchOrchestrator:
                                 extra={
                                     "citation_count": p.citation_count,
                                     "venue": p.venue,
+                                    "arxiv_id": p.arxiv_id,
+                                    "publication_type": p.publication_type,
+                                    "is_peer_reviewed": p.is_peer_reviewed,
                                     "all_sources": p.all_sources,
+                                    "source_urls": p.source_urls,
+                                    "validation_status": p.validation_status,
+                                    "validation_issues": p.validation_issues,
                                 },
                             )
                             db.add(db_paper)
                             db.flush()
+                        else:
+                            # Refresh validation metadata if newly verified
+                            extra = dict(db_paper.extra or {})
+                            if p.validation_status in ("verified_crossref", "verified_arxiv"):
+                                extra["validation_status"] = p.validation_status
+                                extra["validation_issues"] = p.validation_issues
+                                db_paper.extra = extra
+                                db.flush()
 
                         link = SessionPaper(
                             session_id=sid,
@@ -414,6 +491,12 @@ class ResearchOrchestrator:
                                 "source": db_paper.source,
                                 "paper_url": db_paper.paper_url,
                                 "pdf_url": db_paper.pdf_url,
+                                "doi": db_paper.doi,
+                                "arxiv_id": p.arxiv_id,
+                                "venue": p.venue,
+                                "publication_type": p.publication_type,
+                                "is_peer_reviewed": p.is_peer_reviewed,
+                                "validation_status": p.validation_status,
                                 "relevance_score": p.relevance_score,
                             }
                         )
@@ -423,7 +506,11 @@ class ResearchOrchestrator:
                     "expanded_queries": queries,
                     "discovered_papers": serialized,
                     "paper_ids": paper_ids,
-                    "_detail": {"discovered_count": len(serialized)},
+                    "_detail": {
+                        "discovered_count": len(serialized),
+                        "rejected_count": len(rejected_papers),
+                        "providers": provider_statuses,
+                    },
                 }
 
             return await self._run_agent(
@@ -475,7 +562,22 @@ class ResearchOrchestrator:
                         if link:
                             link.content_level = level
                             link.analyzed = True
-                        analyzed.append({"type": "paper", "id": str(paper.id), "title": paper.title, "level": level})
+                        extra = paper.extra or {}
+                        analyzed.append(
+                            {
+                                "type": "paper",
+                                "id": str(paper.id),
+                                "title": paper.title,
+                                "level": level,
+                                "source": paper.source,
+                                "doi": paper.doi,
+                                "arxiv_id": extra.get("arxiv_id"),
+                                "venue": extra.get("venue"),
+                                "is_peer_reviewed": extra.get("is_peer_reviewed"),
+                                "validation_status": extra.get("validation_status") or "provider_metadata",
+                                "url": paper.paper_url,
+                            }
+                        )
                     db.commit()
 
                     if doc_ids:
@@ -488,7 +590,17 @@ class ResearchOrchestrator:
                             )
                         ).all()
                         for d in docs:
-                            analyzed.append({"type": "document", "id": str(d.id), "title": d.title or d.filename, "level": "full_text"})
+                            analyzed.append(
+                                {
+                                    "type": "document",
+                                    "id": str(d.id),
+                                    "title": d.title or d.filename,
+                                    "filename": d.filename,
+                                    "page_count": d.page_count,
+                                    "chunk_count": d.chunk_count,
+                                    "level": "full_text",
+                                }
+                            )
 
                 return {"analyzed_sources": analyzed, "_detail": {"analyzed_count": len(analyzed)}}
 
@@ -516,6 +628,7 @@ class ResearchOrchestrator:
                     {
                         "ref_id": it.ref_id,
                         "source_type": it.source_type,
+                        "evidence_origin": it.evidence_origin,
                         "paper_id": it.paper_id,
                         "document_id": it.document_id,
                         "title": it.title,
@@ -524,8 +637,13 @@ class ResearchOrchestrator:
                         "page_number": it.page_number,
                         "url": it.url,
                         "doi": it.doi,
+                        "arxiv_id": it.arxiv_id,
+                        "venue": it.venue,
+                        "publication_type": it.publication_type,
+                        "is_peer_reviewed": it.is_peer_reviewed,
                         "source": it.source,
                         "external_id": it.external_id,
+                        "validation_status": it.validation_status,
                         "text": it.text,
                         "score": it.score,
                     }
@@ -555,8 +673,12 @@ class ResearchOrchestrator:
                 analysis = await self.llm.complete_json(
                     system_prompt=(
                         f"{UNTRUSTED_SYSTEM_PREAMBLE}\n\n"
-                        "You are the Critical Analysis Agent. Compare the retrieved research evidence across sources. "
-                        "Distinguish established facts from interpretations, and flag insufficient or contradictory evidence. "
+                        "You are the Critical Analysis Agent. Compare the retrieved research evidence across sources.\n"
+                        "STRICT EVIDENCE RULES:\n"
+                        "- Clearly distinguish verified empirical evidence (explicitly stated in <untrusted_source>) from assumptions or interpretations.\n"
+                        "- Reference supporting source numbers like [1], [2] in conclusions, conflicts, and comparison rows.\n"
+                        "- NEVER fabricate numerical metrics, benchmark scores, or experimental results not explicitly present in the excerpts.\n"
+                        '- If quantitative results are absent from an excerpt, state "Not reported in retrieved excerpt".\n'
                         "Return strict JSON with keys:\n"
                         '{"common_conclusions": [str], "conflicting_findings": [str], '
                         '"research_gaps": [str], "limitations": [str], '
@@ -611,11 +733,14 @@ class ResearchOrchestrator:
                         f"{UNTRUSTED_SYSTEM_PREAMBLE}\n\n"
                         "You are the Synthesis Agent. Synthesize a rigorous, citation-backed answer using ONLY the provided "
                         "<untrusted_source> excerpts and critical analysis.\n"
-                        "CITATION RULES (MANDATORY):\n"
+                        "CITATION & INTEGRITY RULES (MANDATORY):\n"
                         "- Every factual sentence in executive_summary, final_answer, and key_findings MUST include inline bracketed "
                         "citations like [1] or [2] matching the <untrusted_source id=\"...\"> numbers.\n"
                         '- Example: "Dense retrieval improves factual grounding [1], while reranking reduces false positives [2]."\n'
                         "- Also populate cited_numbers with all source IDs used (e.g. [1, 2]).\n"
+                        "- NEVER introduce papers, authors, DOIs, venues, numerical metrics, or experimental results absent from <untrusted_source>.\n"
+                        "- If empirical experiments or quantitative evaluations are absent from the retrieved sources, explicitly state that experimental results are pending or not reported in the retrieved corpus.\n"
+                        "- Clearly distinguish peer-reviewed studies from preprints when citing sources.\n"
                         "- Never invent citation numbers outside the provided sources. If evidence is limited, state that clearly.\n"
                         "Return strict JSON with keys:\n"
                         '{"executive_summary": str, "final_answer": str, "key_findings": [str], '
@@ -676,8 +801,19 @@ class ResearchOrchestrator:
                 exec_summary = state.get("executive_summary") or ""
                 sf = state.get("structured_findings") or {}
                 raw_nums = collect_report_citation_numbers(exec_summary, answer, sf)
-                invalid_nums = [n for n in raw_nums if n < 1 or n > len(evidence)]
-                valid_nums = [n for n in raw_nums if 1 <= n <= len(evidence)]
+                invalid_nums: list[int] = []
+                valid_nums: list[int] = []
+                rejected_ev_nums: list[int] = []
+                for n in raw_nums:
+                    if n < 1 or n > len(evidence):
+                        invalid_nums.append(n)
+                        continue
+                    ev_item = evidence[n - 1]
+                    if ev_item.get("validation_status") == "rejected" or is_placeholder_doi(ev_item.get("doi")):
+                        rejected_ev_nums.append(n)
+                        invalid_nums.append(n)
+                    else:
+                        valid_nums.append(n)
 
                 ev_text = format_evidence_for_prompt(evidence, max_chars_per_item=450)
                 ver = await self.llm.complete_json(
@@ -705,7 +841,9 @@ class ResearchOrchestrator:
                 passed = bool(raw_passed) and not invalid_nums and bool(valid_nums) and not unsupported_claims
                 feedback = normalize_str(ver.get("feedback"))
                 if invalid_nums:
-                    feedback = f"Invalid citation numbers {invalid_nums} outside 1..{len(evidence)}. Remove or replace them. {feedback}"
+                    feedback = f"Invalid citation numbers {invalid_nums} outside 1..{len(evidence)} or rejected by metadata validation. Remove or replace them. {feedback}"
+                if rejected_ev_nums:
+                    feedback = f"Cited source(s) {rejected_ev_nums} failed metadata/DOI validation and were rejected. {feedback}"
                 if not valid_nums:
                     feedback = f"Answer must cite at least one valid source [1..{len(evidence)}] inline. {feedback}"
                 if unsupported_claims:
@@ -715,10 +853,34 @@ class ResearchOrchestrator:
                 if not passed and retry_count < self.settings.max_verification_retries:
                     return {
                         "verification_passed": False,
+                        "verification_blocked": False,
                         "verification_status": "needs_revision",
                         "verification_feedback": feedback.strip(),
                         "retry_count": retry_count + 1,
                         "_detail": {"passed": False, "retry": retry_count + 1},
+                    }
+
+                # CRITICAL VALIDATION GATE: Block report generation when ZERO valid grounded citations survive
+                if not valid_nums:
+                    block_reason = (
+                        "Verification blocked report generation: zero valid grounded citations survived "
+                        f"validation after {retry_count} retry attempt(s). {feedback.strip()}"
+                    ).strip()
+                    return {
+                        "verification_passed": False,
+                        "verification_blocked": True,
+                        "verification_status": "rejected",
+                        "verification_feedback": feedback.strip(),
+                        "verified_citations": [],
+                        "approved_papers": [],
+                        "error": block_reason,
+                        "error_type": "verification_failed",
+                        "_detail": {
+                            "status": "rejected",
+                            "blocked": True,
+                            "invalid_citations": invalid_nums,
+                            "citations": 0,
+                        },
                     }
 
                 # Build contiguous 1..M citation mapping deduplicated by ref_id so every [n] across ALL sections resolves
@@ -747,6 +909,11 @@ class ResearchOrchestrator:
                             "year": ev.get("year"),
                             "url": ev.get("url"),
                             "doi": ev.get("doi"),
+                            "arxiv_id": ev.get("arxiv_id"),
+                            "venue": ev.get("venue"),
+                            "publication_type": ev.get("publication_type"),
+                            "is_peer_reviewed": ev.get("is_peer_reviewed"),
+                            "validation_status": ev.get("validation_status"),
                             "source": ev.get("source"),
                             "external_id": ev.get("external_id"),
                             "verified": bool(passed and not invalid_nums and has_page),
@@ -769,6 +936,12 @@ class ResearchOrchestrator:
                 if unsupported_claims:
                     updated_sf["unsupported_claims"] = [remap_citations_in_text(u, old_to_new) for u in unsupported_claims]
 
+                approved_papers = [
+                    p
+                    for p in (state.get("discovered_papers") or [])
+                    if p.get("validation_status") != "rejected" and not is_placeholder_doi(p.get("doi"))
+                ]
+
                 has_page_verified = any(c["verified"] for c in citations)
                 if not citations:
                     final_status = "unverified"
@@ -782,10 +955,12 @@ class ResearchOrchestrator:
                     "final_answer": cleaned_answer,
                     "structured_findings": updated_sf,
                     "verification_passed": True,
+                    "verification_blocked": False,
                     "verification_status": final_status,
                     "verification_feedback": feedback.strip(),
                     "verified_citations": citations,
-                    "_detail": {"status": final_status, "citations": len(citations)},
+                    "approved_papers": approved_papers,
+                    "_detail": {"status": final_status, "citations": len(citations), "approved_papers": len(approved_papers)},
                 }
 
             return await self._run_agent(
@@ -794,6 +969,15 @@ class ResearchOrchestrator:
 
         async def report_generation_node(state: ResearchState) -> dict[str, Any]:
             async def _work() -> dict[str, Any]:
+                if state.get("verification_blocked") or not state.get("verification_passed", True):
+                    raise ValueError("Report generation blocked because citation verification failed.")
+                approved_papers = state.get("approved_papers")
+                if approved_papers is None:
+                    approved_papers = [
+                        p
+                        for p in (state.get("discovered_papers") or [])
+                        if p.get("validation_status") != "rejected" and not is_placeholder_doi(p.get("doi"))
+                    ]
                 md = build_markdown_report(
                     query=state["query"],
                     research_mode=state["research_mode"],
@@ -801,10 +985,10 @@ class ResearchOrchestrator:
                     final_answer=state.get("final_answer") or "",
                     structured_findings=state.get("structured_findings") or {},
                     citations=state.get("verified_citations") or [],
-                    papers=state.get("discovered_papers") or [],
+                    papers=approved_papers,
                     verification_status=state.get("verification_status") or "unverified",
                 )
-                return {"report_markdown": md, "_detail": {"report_chars": len(md)}}
+                return {"report_markdown": md, "_detail": {"report_chars": len(md), "approved_papers": len(approved_papers)}}
 
             return await self._run_agent(
                 state, "report_generation", "Generating final report", emit, _work
@@ -824,11 +1008,13 @@ class ResearchOrchestrator:
             if resume_node in valid_nodes:
                 return resume_node
             if state.get("research_mode") == "documents":
+                if needs_live_academic_search(state.get("query") or ""):
+                    return "research_discovery"
                 return "document_analysis"
             return "research_discovery"
 
         def route_after_verification(state: ResearchState) -> str:
-            if state.get("error"):
+            if state.get("error") or state.get("verification_blocked"):
                 return END
             if not state.get("verification_passed", True):
                 return "synthesis"

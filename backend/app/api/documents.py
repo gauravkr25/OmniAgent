@@ -1,3 +1,4 @@
+import logging
 import uuid
 from pathlib import Path
 
@@ -8,11 +9,17 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
 from app.core.rate_limit import client_ip
+from app.document_processing.media_processor import (
+    SUPPORTED_EXTENSIONS,
+    get_media_type,
+    is_supported_file,
+)
 from app.document_processing.pdf_processor import PDFValidationError
 from app.models import Document, User
-from app.rag.retriever import ingest_uploaded_pdf
+from app.rag.retriever import ingest_uploaded_document
 from app.schemas import DocumentOut
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 
@@ -33,12 +40,20 @@ async def upload_documents(
         )
 
     results: list[DocumentOut] = []
+    errors: list[str] = []
     for f in files:
-        if not f.filename or not f.filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Only PDF files are allowed: {f.filename}")
+        fname = f.filename or "unnamed_file"
+        if not f.filename or not is_supported_file(f.filename):
+            allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            msg = f"Unsupported file format: {fname}. Supported: {allowed}"
+            logger.warning("Upload rejected for user=%s file=%s: %s", current_user.id, fname, msg)
+            if len(files) == 1:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
+            errors.append(f"{fname}: {msg}")
+            continue
         data = await f.read()
         try:
-            doc = await ingest_uploaded_pdf(
+            doc = await ingest_uploaded_document(
                 db=db,
                 settings=settings,
                 embedder=request.app.state.embedder,
@@ -47,9 +62,31 @@ async def upload_documents(
                 filename=f.filename,
                 data=data,
             )
-            results.append(DocumentOut.model_validate(doc))
+            out = DocumentOut.model_validate(doc)
+            out.is_duplicate = bool(getattr(doc, "is_duplicate", False))
+            results.append(out)
         except PDFValidationError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+            logger.warning("Upload validation error for user=%s file=%s: %s", current_user.id, fname, exc)
+            if len(files) == 1:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{fname}: {exc}")
+            errors.append(f"{fname}: {exc}")
+        except Exception as exc:
+            logger.exception("Unexpected error ingesting upload user=%s file=%s", current_user.id, fname)
+            if len(files) == 1:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to process {fname}: {exc}",
+                )
+            errors.append(f"{fname}: {exc}")
+
+    if errors and not results:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="; ".join(errors))
+    if errors:
+        # Never silently discard failed files in a multi-file batch: return partial-failure detail explicitly
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Processed {len(results)} file(s), but {len(errors)} failed: {'; '.join(errors)}",
+        )
     return results
 
 
@@ -90,8 +127,8 @@ def download_document_file(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     path = Path(doc.storage_path)
     if not path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored PDF file missing")
-    return FileResponse(path, media_type="application/pdf", filename=doc.filename)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file missing")
+    return FileResponse(path, media_type=get_media_type(doc.filename), filename=doc.filename)
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

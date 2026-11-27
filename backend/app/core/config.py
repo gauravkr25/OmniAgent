@@ -57,12 +57,17 @@ class Settings(BaseSettings):
     # Files
     upload_dir: str = "./data/uploads"
     max_upload_mb: int = 25
+    max_media_upload_mb: int = 150
     max_pdf_pages: int = 400
     max_documents_per_user: int = 200
+    groq_whisper_model: str = "whisper-large-v3-turbo"
 
     # Research APIs
     semantic_scholar_api_key: str = ""
-    contact_email: str = ""  # used for Crossref "polite pool"
+    openalex_api_key: str = ""
+    contact_email: str = ""  # used for Crossref & OpenAlex "polite pool"
+    research_providers: str = "arxiv,crossref,openalex,semantic_scholar"
+    research_cache_ttl_seconds: int = 900
     max_papers_discover: int = 12
     max_papers_analyze: int = 5
     pdf_download_timeout: float = 30.0

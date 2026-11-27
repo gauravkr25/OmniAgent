@@ -3,8 +3,10 @@ import logging
 from collections import defaultdict
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.auth import router as auth_router
 from app.api.chat_reports_system import chat_router, reports_router, system_router
@@ -42,6 +44,17 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        errors = exc.errors()
+        logging.getLogger("app.validation").warning(
+            "Request validation failed on %s %s: %s",
+            request.method,
+            request.url.path,
+            errors,
+        )
+        return JSONResponse(status_code=422, content={"detail": errors})
 
     engine = make_engine(s.database_url)
     session_factory = make_session_factory(engine)

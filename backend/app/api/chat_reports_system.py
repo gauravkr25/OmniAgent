@@ -7,12 +7,22 @@ from sqlalchemy.orm import Session
 
 from app.agents.state import UNTRUSTED_SYSTEM_PREAMBLE, format_evidence_for_prompt
 from app.api.deps import get_current_user, get_db
-from app.models import ChatMessage, ResearchSession, SessionPaper, User
+from app.models import ChatMessage, ResearchPaper, ResearchSession, SessionPaper, User
 from app.rag.retriever import retrieve_evidence
+from app.research.tools import (
+    AcademicToolOutput,
+    needs_live_academic_search,
+    plan_academic_search_queries,
+    search_academic_literature,
+)
 from app.schemas import ChatMessageOut, ChatMessageRequest, ReportGenerateRequest
 from app.services.citation_integrity import strip_stale_citation_markers, verify_followup_answer
 from app.services.llm import LLMUnavailableError
-from app.services.report_generator import build_pdf_report
+from app.services.report_generator import (
+    build_ieee_bibtex,
+    build_ieee_latex,
+    build_ieee_pdf,
+)
 
 chat_router = APIRouter(prefix="/api/chat", tags=["chat"])
 reports_router = APIRouter(prefix="/api/reports", tags=["reports"])
@@ -43,7 +53,33 @@ async def send_chat_message(
         link.paper_id
         for link in db.scalars(select(SessionPaper).where(SessionPaper.session_id == sess.id)).all()
     ]
+    session_paper_titles = (
+        [
+            p.title
+            for p in db.scalars(select(ResearchPaper).where(ResearchPaper.id.in_(paper_ids))).all()
+            if p.title
+        ]
+        if paper_ids
+        else []
+    )
     doc_ids = [uuid.UUID(str(d)) for d in (sess.document_ids or [])]
+
+    # Invoke live academic discovery tool when the user requests external search or live bibliography verification
+    live_output: AcademicToolOutput | None = None
+    live_ev_dicts: list[dict] = []
+    if needs_live_academic_search(payload.message):
+        planned_queries = await plan_academic_search_queries(
+            llm=request.app.state.llm,
+            user_message=payload.message,
+            session_titles=session_paper_titles,
+        )
+        live_output = await search_academic_literature(
+            queries=planned_queries or [payload.message],
+            settings=request.app.state.settings,
+            max_results_per_provider=8,
+            max_papers=10,
+        )
+        live_ev_dicts = live_output.to_evidence_items()
 
     evidence = await retrieve_evidence(
         db=db,
@@ -55,9 +91,11 @@ async def send_chat_message(
         document_ids=doc_ids,
         top_k=8,
     )
-    ev_dicts = [
+    local_ev_dicts = [
         {
             "ref_id": e.ref_id,
+            "source_type": e.source_type,
+            "evidence_origin": e.evidence_origin,
             "paper_id": e.paper_id,
             "document_id": e.document_id,
             "title": e.title,
@@ -67,11 +105,17 @@ async def send_chat_message(
             "text": e.text,
             "url": e.url,
             "doi": e.doi,
+            "arxiv_id": e.arxiv_id,
+            "venue": e.venue,
+            "publication_type": e.publication_type,
+            "is_peer_reviewed": e.is_peer_reviewed,
             "source": e.source,
             "external_id": e.external_id,
         }
         for e in evidence
     ]
+    # Place live academic API records first so they are prominently available for citation & verification
+    ev_dicts = live_ev_dicts + local_ev_dicts
 
     history_rows = db.scalars(
         select(ChatMessage).where(ChatMessage.session_id == sess.id).order_by(ChatMessage.created_at.desc()).limit(6)
@@ -82,25 +126,43 @@ async def send_chat_message(
     )
     prior_summary = strip_stale_citation_markers(sess.result.executive_summary if sess.result else "")
 
+    provider_status_block = (
+        f"\n\n{live_output.format_provider_status_summary()}\n"
+        if live_output is not None
+        else ""
+    )
+    live_rules = (
+        "- LIVE ACADEMIC SEARCH WAS EXECUTED for this request via arXiv, Crossref, OpenAlex, and Semantic Scholar.\n"
+        "- Sources marked origin=\"live_academic_api\" are LIVE-VERIFIED metadata returned directly by external APIs.\n"
+        "- Sources marked origin=\"uploaded_document\" are user-uploaded excerpts and MUST NOT be treated as live external API verification.\n"
+        "- For each live scholarly paper you present, cite its [n] ID and include its exact title, authors, year, venue, DOI or arXiv ID, classification (Peer-Reviewed vs Preprint), provider, and official source URL verbatim from the evidence.\n"
+        "- Report any provider failures or HTTP 429 rate limits accurately based on LIVE ACADEMIC PROVIDER EXECUTION STATUS.\n"
+        "- NEVER fabricate missing DOIs, venues, URLs, or papers not present in the evidence.\n"
+        if live_output is not None
+        else ""
+    )
+
     try:
         raw_answer = await request.app.state.llm.complete(
             system_prompt=(
                 f"{UNTRUSTED_SYSTEM_PREAMBLE}\n\n"
-                "You are OmniAgent's Follow-up Research Assistant. Answer the user's follow-up question "
-                "using ONLY the retrieved <untrusted_source> excerpts below (and prior context without reusing old citation numbers). "
-                "CITATION RULES:\n"
+                "You are OmniAgent's Follow-up Research Assistant. Answer the user's question "
+                "using ONLY the retrieved <untrusted_source> evidence below (which includes live external academic API results when origin=\"live_academic_api\").\n"
+                "CITATION & VERIFICATION RULES:\n"
+                f"{live_rules}"
                 "- Cite sources inline as [1], [2], etc. matching ONLY the <untrusted_source id=\"...\"> numbers in THIS prompt.\n"
                 "- NEVER state numerical metrics (e.g. MRR, Recall, percentages) unless they appear in the cited excerpt.\n"
-                "- If the retrieved excerpts do not contain sufficient evidence, explicitly state that limitation."
+                "- If evidence is missing or unverified, explicitly state that limitation."
             ),
             user_prompt=(
-                f"Original query: {sess.query}\n"
+                f"Original session query: {sess.query}\n"
                 f"Prior summary (citations stripped): {prior_summary}\n\n"
-                f"Recent conversation (citations stripped):\n{history_text}\n\n"
-                f"Retrieved evidence:\n{format_evidence_for_prompt(ev_dicts)}\n\n"
+                f"Recent conversation (citations stripped):\n{history_text}"
+                f"{provider_status_block}\n"
+                f"Retrieved evidence:\n{format_evidence_for_prompt(ev_dicts, max_chars_per_item=950)}\n\n"
                 f"Follow-up question: {payload.message}"
             ),
-            max_tokens=1400,
+            max_tokens=2200,
         )
     except LLMUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
@@ -112,15 +174,19 @@ async def send_chat_message(
         evidence=ev_dicts,
     )
 
+    msg_meta = {
+        "verification_status": verified["verification_status"],
+        "unsupported_claims": verified["unsupported_claims"],
+        "sources": verified["citations"],
+    }
+    if live_output is not None:
+        msg_meta["live_discovery"] = live_output.to_meta_dict()
+
     assistant_msg = ChatMessage(
         session_id=sess.id,
         role="assistant",
         content=verified["answer"],
-        meta={
-            "verification_status": verified["verification_status"],
-            "unsupported_claims": verified["unsupported_claims"],
-            "sources": verified["citations"],
-        },
+        meta=msg_meta,
     )
     db.add(assistant_msg)
     db.commit()
@@ -172,7 +238,7 @@ def generate_report(
 @reports_router.get("/{report_id}/download")
 def download_report(
     report_id: uuid.UUID,
-    format: str = Query(default="pdf", pattern="^(pdf|markdown|json)$"),
+    format: str = Query(default="pdf", pattern="^(pdf|ieee_pdf|latex|bibtex|markdown|json)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -191,15 +257,50 @@ def download_report(
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="omniagent-report-{sess.id}.md"'},
         )
-    if format == "json":
-        from app.api.research import _serialize_session
+    from app.api.research import _enrich_session_citations, _serialize_session
 
+    if format == "json":
         return _serialize_session(db, sess)
-    pdf_bytes = build_pdf_report(sess.result.report_markdown, title=f"OmniAgent - {sess.query[:60]}")
+
+    cits_dicts, papers_dicts = _enrich_session_citations(db, sess)
+    if format == "latex":
+        tex = build_ieee_latex(
+            query=sess.query,
+            research_mode=sess.research_mode,
+            executive_summary=sess.result.executive_summary,
+            final_answer=sess.result.final_answer,
+            structured_findings=sess.result.structured_findings or {},
+            citations=cits_dicts,
+            papers=papers_dicts,
+            verification_status=sess.result.verification_status,
+        )
+        return Response(
+            content=tex,
+            media_type="application/x-tex; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.tex"'},
+        )
+    if format == "bibtex":
+        bib = build_ieee_bibtex(cits_dicts)
+        return Response(
+            content=bib,
+            media_type="application/x-bibtex; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.bib"'},
+        )
+
+    pdf_bytes = build_ieee_pdf(
+        query=sess.query,
+        research_mode=sess.research_mode,
+        executive_summary=sess.result.executive_summary,
+        final_answer=sess.result.final_answer,
+        structured_findings=sess.result.structured_findings or {},
+        citations=cits_dicts,
+        papers=papers_dicts,
+        verification_status=sess.result.verification_status,
+    )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="omniagent-report-{sess.id}.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="omniagent-ieee-{sess.id}.pdf"'},
     )
 
 

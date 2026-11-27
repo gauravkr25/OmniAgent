@@ -32,7 +32,7 @@ import {
 import { AgentActivityPanel, type LiveAgentState } from "@/components/AgentActivityPanel";
 import { AnalyticsView } from "@/components/AnalyticsView";
 import { ResearchResultsView } from "@/components/ResearchResultsView";
-import { api, getToken, setToken } from "@/services/api";
+import { api, getToken, setToken, toErrorMessage } from "@/services/api";
 import type {
   AnalyticsData,
   ChatMessage,
@@ -45,6 +45,63 @@ import type {
 } from "@/types/omniagent";
 
 type NavTab = "dashboard" | "research" | "history" | "documents" | "reports" | "settings";
+
+interface FileUploadStatusItem {
+  key: string;
+  filename: string;
+  status: "queued" | "processing" | "ready" | "duplicate" | "failed";
+  detail?: string;
+}
+
+const ACCEPTED_UPLOAD_TYPES =
+  ".pdf,.md,.markdown,.txt,.rst,.csv,.json,.mp4,.mov,.mkv,.webm,.avi,.m4v,.mp3,.wav,.m4a,.ogg,.flac,application/pdf,text/markdown,text/plain,video/*,audio/*";
+
+function getFileTypeMeta(filename: string): {
+  badge: string;
+  unit: string;
+  viewLabel: string;
+  tone: string;
+} {
+  const ext = (filename.split(".").pop() || "").toLowerCase();
+  if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].includes(ext)) {
+    return {
+      badge: ext.toUpperCase(),
+      unit: "min",
+      viewLabel: "Play Video",
+      tone: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-300 border-cyan-500/30",
+    };
+  }
+  if (["mp3", "wav", "m4a", "ogg", "flac"].includes(ext)) {
+    return {
+      badge: ext.toUpperCase(),
+      unit: "min",
+      viewLabel: "Play Audio",
+      tone: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border-indigo-500/30",
+    };
+  }
+  if (["md", "markdown"].includes(ext)) {
+    return {
+      badge: "MD",
+      unit: "sec",
+      viewLabel: "View Markdown",
+      tone: "bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30",
+    };
+  }
+  if (["txt", "rst", "csv", "json"].includes(ext)) {
+    return {
+      badge: ext.toUpperCase(),
+      unit: "sec",
+      viewLabel: "View File",
+      tone: "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30",
+    };
+  }
+  return {
+    badge: "PDF",
+    unit: "p",
+    viewLabel: "View PDF",
+    tone: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/25",
+  };
+}
 
 const SUGGESTED_QUERIES = [
   "What are the latest advancements in Retrieval-Augmented Generation?",
@@ -82,6 +139,7 @@ export default function OmniAgentApp() {
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState<"all" | "completed" | "failed" | "quota_exhausted">("all");
   const [uploading, setUploading] = useState(false);
+  const [uploadStatuses, setUploadStatuses] = useState<FileUploadStatusItem[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [history, setHistory] = useState<ResearchHistoryItem[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
@@ -181,7 +239,7 @@ export default function OmniAgentApp() {
       setUser(res.user);
       showToast(`Welcome, ${res.user.name}`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+      setAuthError(toErrorMessage(err, "Authentication failed"));
     } finally {
       setAuthLoading(false);
     }
@@ -263,21 +321,39 @@ export default function OmniAgentApp() {
 
   const handleStartResearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || submitting) return;
+    const trimmed = query.trim();
+    if (!trimmed || submitting) return;
+    if (trimmed.length < 3) {
+      setResearchError("Please enter a research question with at least 3 characters.");
+      return;
+    }
+    const readyDocIds = new Set(
+      documents.filter((d) => d.processing_status === "ready").map((d) => d.id)
+    );
+    const validSelectedIds = Array.from(new Set(selectedDocIds)).filter((id) => readyDocIds.has(id));
+    if (mode === "documents" && validSelectedIds.length === 0) {
+      setResearchError("Select at least one indexed file before launching document-based research.");
+      return;
+    }
+    if (validSelectedIds.length !== selectedDocIds.length) {
+      setSelectedDocIds(validSelectedIds);
+    }
+
     setResearchError(null);
     setSubmitting(true);
     setLiveStates({});
     setChatMessages([]);
     try {
       const sess = await api.startResearch({
-        query: query.trim(),
+        query: trimmed,
         research_mode: mode,
-        document_ids: selectedDocIds,
+        document_ids: validSelectedIds,
       });
       setActiveSession(sess);
       subscribeToSession(sess.id);
     } catch (err) {
-      setResearchError(err instanceof Error ? err.message : "Failed to start research");
+      console.error("[OmniAgent Research Error]", err);
+      setResearchError(toErrorMessage(err, "Failed to start research"));
     } finally {
       setSubmitting(false);
     }
@@ -285,15 +361,98 @@ export default function OmniAgentApp() {
 
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const fileArray = Array.from(files);
+    const batchTs = Date.now();
+    const initialItems: FileUploadStatusItem[] = fileArray.map((f, idx) => ({
+      key: `${batchTs}-${idx}-${f.name}`,
+      filename: f.name,
+      status: "queued",
+      detail: "Waiting to upload",
+    }));
+
     setUploading(true);
     setResearchError(null);
+    setUploadStatuses(initialItems);
+
+    const readyIds: string[] = [];
+    let readyCount = 0;
+    let duplicateCount = 0;
+    const failedMessages: string[] = [];
+
     try {
-      const uploaded = await api.uploadDocuments(Array.from(files));
-      setSelectedDocIds((prev) => Array.from(new Set([...prev, ...uploaded.map((d) => d.id)])));
+      for (let i = 0; i < fileArray.length; i++) {
+        const file = fileArray[i];
+        const key = initialItems[i].key;
+        setUploadStatuses((prev) =>
+          prev.map((item) =>
+            item.key === key
+              ? { ...item, status: "processing", detail: "Uploading & indexing..." }
+              : item
+          )
+        );
+
+        try {
+          const uploaded = await api.uploadDocuments([file]);
+          const doc = uploaded[0];
+          if (doc) {
+            readyIds.push(doc.id);
+            if (doc.is_duplicate) {
+              duplicateCount += 1;
+              setUploadStatuses((prev) =>
+                prev.map((item) =>
+                  item.key === key
+                    ? {
+                        ...item,
+                        status: "duplicate",
+                        detail: `Duplicate detected — reused existing (${doc.chunk_count} chunks)`,
+                      }
+                    : item
+                )
+              );
+            } else {
+              readyCount += 1;
+              setUploadStatuses((prev) =>
+                prev.map((item) =>
+                  item.key === key
+                    ? {
+                        ...item,
+                        status: "ready",
+                        detail: `Indexed (${doc.chunk_count} chunks)`,
+                      }
+                    : item
+                )
+              );
+            }
+          }
+        } catch (err) {
+          const msg = toErrorMessage(err, `Failed to process ${file.name}`);
+          console.error("[OmniAgent File Upload Failed]", { filename: file.name, err });
+          failedMessages.push(`${file.name}: ${msg}`);
+          setUploadStatuses((prev) =>
+            prev.map((item) =>
+              item.key === key ? { ...item, status: "failed", detail: msg } : item
+            )
+          );
+        }
+      }
+
+      if (readyIds.length > 0) {
+        setSelectedDocIds((prev) => Array.from(new Set([...prev, ...readyIds])));
+      }
       await refreshWorkspaceData();
-      showToast(`Indexed ${uploaded.length} PDF document${uploaded.length > 1 ? "s" : ""}.`);
-    } catch (err) {
-      setResearchError(err instanceof Error ? err.message : "PDF upload failed");
+
+      if (failedMessages.length > 0) {
+        setResearchError(
+          `${failedMessages.length} of ${fileArray.length} file(s) failed — see per-file status below.`
+        );
+      }
+      const summaryParts: string[] = [];
+      if (readyCount > 0) summaryParts.push(`${readyCount} indexed`);
+      if (duplicateCount > 0) summaryParts.push(`${duplicateCount} duplicate reused`);
+      if (failedMessages.length > 0) summaryParts.push(`${failedMessages.length} failed`);
+      if (summaryParts.length > 0) {
+        showToast(`Upload complete: ${summaryParts.join(", ")}.`);
+      }
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -444,6 +603,64 @@ export default function OmniAgentApp() {
     );
   }
 
+  const uploadStatusPanel =
+    uploadStatuses.length > 0 ? (
+      <div className="rounded-2xl border border-slate-200/70 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.025] p-3.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+            File Processing Status ({uploadStatuses.length})
+          </span>
+          {!uploading && (
+            <button
+              type="button"
+              onClick={() => setUploadStatuses([])}
+              className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+          {uploadStatuses.map((item) => {
+            const badgeClass =
+              item.status === "ready"
+                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/30"
+                : item.status === "duplicate"
+                ? "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
+                : item.status === "failed"
+                ? "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30"
+                : item.status === "processing"
+                ? "bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30"
+                : "bg-slate-200/70 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-white/15";
+            return (
+              <div
+                key={item.key}
+                className="flex flex-wrap items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-white/60 dark:bg-black/25 border border-slate-200/60 dark:border-white/[0.06]"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-mono text-[11px] font-medium truncate">{item.filename}</div>
+                  {item.detail && (
+                    <div
+                      className={`text-[11px] mt-0.5 break-words ${
+                        item.status === "failed"
+                          ? "text-rose-600 dark:text-rose-300"
+                          : "text-slate-500 dark:text-slate-400"
+                      }`}
+                    >
+                      {item.detail}
+                    </div>
+                  )}
+                </div>
+                <span className={`text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded-md border shrink-0 ${badgeClass}`}>
+                  {item.status}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
   const filteredDocs = documents.filter(
     (d) =>
       !docSearch.trim() ||
@@ -456,7 +673,7 @@ export default function OmniAgentApp() {
   const navItems: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     { id: "research", label: "New Research", icon: Plus },
-    { id: "documents", label: "My PDFs", icon: FolderOpen },
+    { id: "documents", label: "My Files & Media", icon: FolderOpen },
     { id: "history", label: "Research History", icon: History },
     { id: "reports", label: "Saved Reports", icon: FileText },
     { id: "settings", label: "Analytics & Settings", icon: BarChart3 },
@@ -608,7 +825,7 @@ export default function OmniAgentApp() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,application/pdf"
+        accept={ACCEPTED_UPLOAD_TYPES}
         multiple
         className="hidden"
         onChange={(e) => handleUploadFiles(e.target.files)}
@@ -782,7 +999,7 @@ export default function OmniAgentApp() {
                   {/* Recent Documents */}
                   <div className="glass-panel rounded-2xl p-5 space-y-3">
                     <div className="flex items-center justify-between">
-                      <h2 className="text-sm font-semibold">Recent PDFs</h2>
+                      <h2 className="text-sm font-semibold">Recent Files &amp; Media</h2>
                       <button
                         onClick={() => setTab("documents")}
                         className="text-xs text-violet-600 dark:text-violet-400 hover:underline"
@@ -791,18 +1008,28 @@ export default function OmniAgentApp() {
                       </button>
                     </div>
                     {documents.length === 0 ? (
-                      <p className="text-xs text-slate-500 dark:text-slate-400">No PDFs uploaded yet.</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">No files uploaded yet.</p>
                     ) : (
                       <div className="space-y-2">
-                        {documents.slice(0, 3).map((d) => (
-                          <div
-                            key={d.id}
-                            className="p-2.5 rounded-xl border border-slate-200/60 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] text-xs flex items-center justify-between gap-2"
-                          >
-                            <span className="truncate font-medium">{d.title || d.filename}</span>
-                            <span className="text-[10px] font-mono text-slate-400 shrink-0">{d.page_count}p</span>
-                          </div>
-                        ))}
+                        {documents.slice(0, 3).map((d) => {
+                          const meta = getFileTypeMeta(d.filename);
+                          return (
+                            <div
+                              key={d.id}
+                              className="p-2.5 rounded-xl border border-slate-200/60 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] text-xs flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className={`text-[9px] font-mono font-semibold px-1.5 py-0.5 rounded border shrink-0 ${meta.tone}`}>
+                                  {meta.badge}
+                                </span>
+                                <span className="truncate font-medium">{d.title || d.filename}</span>
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                {d.page_count}{meta.unit}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -836,7 +1063,7 @@ export default function OmniAgentApp() {
                     {(
                       [
                         { id: "autonomous", label: "Autonomous" },
-                        { id: "documents", label: "My PDFs" },
+                        { id: "documents", label: "My Files" },
                         { id: "combined", label: "Combined" },
                       ] as const
                     ).map((m) => (
@@ -885,7 +1112,7 @@ export default function OmniAgentApp() {
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-medium">
-                          Selected PDFs ({selectedDocIds.length}) — drag & drop or select below
+                          Selected Files &amp; Media ({selectedDocIds.length}) — drag &amp; drop PDF, Markdown, Text, Video, or Audio
                         </span>
                         <button
                           type="button"
@@ -894,12 +1121,12 @@ export default function OmniAgentApp() {
                           className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg border border-slate-200/80 dark:border-white/10 hover:border-violet-500/40 transition-colors"
                         >
                           <Upload className="w-3.5 h-3.5 text-cyan-400" />
-                          {uploading ? "Indexing PDF..." : "Upload PDFs"}
+                          {uploading ? "Indexing & Transcribing..." : "Upload Files"}
                         </button>
                       </div>
                       {documents.length === 0 ? (
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          No PDFs indexed yet. Drop research PDFs here to begin.
+                          No files indexed yet. Drop PDFs, Markdown (.md), text files, videos (.mp4/.mov/.webm), or audio here to begin.
                         </p>
                       ) : (
                         <div className="flex flex-wrap gap-2">
@@ -907,6 +1134,7 @@ export default function OmniAgentApp() {
                             .filter((d) => d.processing_status === "ready")
                             .map((d) => {
                               const checked = selectedDocIds.includes(d.id);
+                              const meta = getFileTypeMeta(d.filename);
                               return (
                                 <button
                                   key={d.id}
@@ -916,13 +1144,17 @@ export default function OmniAgentApp() {
                                       checked ? prev.filter((x) => x !== d.id) : [...prev, d.id]
                                     )
                                   }
-                                  className={`text-xs px-3 py-1.5 rounded-lg border transition-all ${
+                                  className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition-all ${
                                     checked
                                       ? "bg-violet-600/20 text-violet-700 dark:text-violet-200 border-violet-500/50"
                                       : "border-slate-200/70 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-violet-500/30"
                                   }`}
                                 >
-                                  {d.filename} ({d.page_count}p)
+                                  <span className={`text-[9px] font-mono font-semibold px-1 py-0.5 rounded border ${meta.tone}`}>
+                                    {meta.badge}
+                                  </span>
+                                  <span>{d.filename}</span>
+                                  <span className="opacity-70">({d.page_count}{meta.unit})</span>
                                 </button>
                               );
                             })}
@@ -930,6 +1162,8 @@ export default function OmniAgentApp() {
                       )}
                     </div>
                   )}
+
+                  {uploadStatusPanel}
 
                   {researchError && (
                     <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-500 dark:text-rose-300">
@@ -1063,7 +1297,7 @@ export default function OmniAgentApp() {
             </motion.div>
           )}
 
-          {/* MY PDFS VIEW */}
+          {/* MY FILES & MEDIA VIEW */}
           {tab === "documents" && (
             <motion.div
               key="documents"
@@ -1074,16 +1308,16 @@ export default function OmniAgentApp() {
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-xl font-semibold tracking-tight">My PDFs</h2>
+                  <h2 className="text-xl font-semibold tracking-tight">My Files &amp; Media</h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    User-isolated research library indexed with SentenceTransformers into ChromaDB
+                    Upload PDFs, Markdown (.md), text, videos (.mp4/.mov/.webm/.mkv), and audio — auto-transcribed &amp; indexed in ChromaDB
                   </p>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <input
                     value={docSearch}
                     onChange={(e) => setDocSearch(e.target.value)}
-                    placeholder="Filter documents..."
+                    placeholder="Filter files..."
                     className="glass-input text-xs px-3.5 py-2 rounded-xl"
                   />
                   <button
@@ -1092,10 +1326,18 @@ export default function OmniAgentApp() {
                     className="btn-cinematic inline-flex items-center gap-1.5 text-xs font-medium px-4 py-2 rounded-xl"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {uploading ? "Uploading..." : "Upload PDFs"}
+                    {uploading ? "Processing..." : "Upload Files"}
                   </button>
                 </div>
               </div>
+
+              {researchError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-500 dark:text-rose-300">
+                  {researchError}
+                </div>
+              )}
+
+              {uploadStatusPanel}
 
               {/* Drag & Drop Upload Zone */}
               <div
@@ -1118,71 +1360,95 @@ export default function OmniAgentApp() {
               >
                 <Upload className="w-6 h-6 mx-auto text-violet-400 mb-2" />
                 <div className="text-xs font-medium">
-                  {uploading ? "Extracting text & generating SentenceTransformer embeddings..." : "Drag and drop research PDFs here, or click to browse"}
+                  {uploading
+                    ? "Extracting text, transcribing video/audio & generating semantic embeddings..."
+                    : "Drag and drop PDFs, Markdown (.md), Text, Video (.mp4, .mov, .webm, .mkv) or Audio here, or click to browse"}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  PDF files up to 25 MB • Strict per-user vector isolation
+                  Documents up to 25 MB • Videos &amp; Audio up to 150 MB (auto-transcribed with timestamps) • Strict per-user vector isolation
                 </p>
               </div>
 
               {filteredDocs.length === 0 ? (
                 <div className="glass-panel rounded-2xl p-12 text-center space-y-3">
                   <FolderOpen className="w-8 h-8 mx-auto text-slate-400" />
-                  <div className="text-sm font-medium">No documents indexed yet</div>
+                  <div className="text-sm font-medium">No files indexed yet</div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                    Upload academic PDFs to run semantic retrieval, methodology comparison, and page-verified citations.
+                    Upload PDFs, Markdown notes, research transcripts, or videos to run semantic retrieval, comparison, and verified citations.
                   </p>
                 </div>
               ) : (
                 <div className="grid sm:grid-cols-2 gap-4">
-                  {filteredDocs.map((doc) => (
-                    <div
-                      key={doc.id}
-                      className="glass-card glass-card-hover rounded-2xl p-5 flex flex-col justify-between gap-4"
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <h3 className="text-sm font-semibold leading-snug line-clamp-2">
-                            {doc.title || doc.filename}
-                          </h3>
-                          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25 shrink-0">
-                            {doc.processing_status}
-                          </span>
+                  {filteredDocs.map((doc) => {
+                    const meta = getFileTypeMeta(doc.filename);
+                    return (
+                      <div
+                        key={doc.id}
+                        className="glass-card glass-card-hover rounded-2xl p-5 flex flex-col justify-between gap-4"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-start gap-2 min-w-0">
+                              <span className={`mt-0.5 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border shrink-0 ${meta.tone}`}>
+                                {meta.badge}
+                              </span>
+                              <h3 className="text-sm font-semibold leading-snug line-clamp-2">
+                                {doc.title || doc.filename}
+                              </h3>
+                            </div>
+                            <span
+                              className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${
+                                doc.processing_status === "ready"
+                                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/25"
+                                  : doc.processing_status === "failed"
+                                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30"
+                                  : "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
+                              }`}
+                            >
+                              {doc.processing_status}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono truncate">
+                            {doc.filename} • {doc.page_count} {meta.unit === "p" ? "pages" : meta.unit === "sec" ? "sections" : "min"} • {doc.chunk_count} chunks
+                          </p>
+                          {doc.processing_status === "failed" && doc.error_message && (
+                            <p className="text-[11px] text-rose-600 dark:text-rose-300 mt-1.5 break-words">
+                              Error: {doc.error_message}
+                            </p>
+                          )}
                         </div>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono">
-                          {doc.filename} • {doc.page_count} pages • {doc.chunk_count} chunks
-                        </p>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200/60 dark:border-white/[0.06]">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200/60 dark:border-white/[0.06]">
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => api.openDocumentFile(doc.id)}
+                              className="text-xs px-3 py-1.5 rounded-lg border border-slate-200/80 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/[0.05]"
+                            >
+                              {meta.viewLabel}
+                            </button>
+                            <button
+                              disabled={doc.processing_status !== "ready"}
+                              onClick={() => {
+                                setSelectedDocIds([doc.id]);
+                                setMode("documents");
+                                setActiveSession(null);
+                                setTab("research");
+                              }}
+                              className="text-xs font-medium px-3 py-1.5 rounded-lg bg-violet-600/90 hover:bg-violet-500 text-white disabled:opacity-40"
+                            >
+                              Research
+                            </button>
+                          </div>
                           <button
-                            onClick={() => api.openDocumentFile(doc.id)}
-                            className="text-xs px-3 py-1.5 rounded-lg border border-slate-200/80 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/[0.05]"
+                            onClick={() => handleDeleteDoc(doc.id)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                            title="Delete file"
                           >
-                            View PDF
-                          </button>
-                          <button
-                            onClick={() => {
-                              setSelectedDocIds([doc.id]);
-                              setMode("documents");
-                              setActiveSession(null);
-                              setTab("research");
-                            }}
-                            className="text-xs font-medium px-3 py-1.5 rounded-lg bg-violet-600/90 hover:bg-violet-500 text-white"
-                          >
-                            Research
+                            <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
-                        <button
-                          onClick={() => handleDeleteDoc(doc.id)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                          title="Delete document"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </motion.div>

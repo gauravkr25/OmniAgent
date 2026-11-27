@@ -18,11 +18,16 @@ export interface Paper {
   paper_url?: string | null;
   pdf_url?: string | null;
   doi?: string | null;
+  arxiv_id?: string | null;
   relevance_score: number;
   content_level: string;
   analyzed: boolean;
   citation_count?: number | null;
   venue?: string | null;
+  publication_type?: string;
+  is_peer_reviewed?: boolean | null;
+  validation_status?: string;
+  all_sources?: string[];
 }
 
 export interface Citation {
@@ -112,6 +117,17 @@ export interface DocumentItem {
   chunk_count: number;
   size_bytes: number;
   uploaded_at: string;
+  is_duplicate?: boolean;
+}
+
+export interface LiveProviderStatus {
+  provider: string;
+  status: string;
+  count: number;
+  cached?: boolean;
+  latency_ms?: number;
+  http_status?: number | null;
+  error?: string | null;
 }
 
 export interface ChatMessage {
@@ -120,7 +136,29 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   meta: {
-    sources?: { number: number; title: string; page_number?: number | null; url?: string | null }[];
+    verification_status?: string;
+    unsupported_claims?: string[];
+    live_discovery?: {
+      executed: boolean;
+      queries: string[];
+      total_raw: number;
+      total_deduped: number;
+      papers_count: number;
+      providers: LiveProviderStatus[];
+    };
+    sources?: {
+      number: number;
+      title: string;
+      page_number?: number | null;
+      url?: string | null;
+      doi?: string | null;
+      arxiv_id?: string | null;
+      venue?: string | null;
+      source?: string | null;
+      evidence_origin?: string | null;
+      peer_review_status?: string | null;
+      verified?: boolean;
+    }[];
   };
   created_at: string;
 }

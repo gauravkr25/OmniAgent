@@ -368,14 +368,44 @@ export function AgentActivityPanel({
 
               {selectedInfo.extraDetail.length > 0 && (
                 <div className="flex flex-wrap gap-2">
-                  {selectedInfo.extraDetail.map(([k, v]) => (
-                    <span
-                      key={k}
-                      className="px-2.5 py-1 rounded-lg bg-white/70 dark:bg-white/[0.04] border border-slate-200/70 dark:border-white/[0.08] font-mono text-[11px]"
-                    >
-                      <span className="text-slate-400">{k.replace(/_/g, " ")}:</span> {String(v)}
-                    </span>
-                  ))}
+                  {selectedInfo.extraDetail.map(([k, v]) => {
+                    if (k === "providers" && Array.isArray(v)) {
+                      return v.map((item, idx) => {
+                        const ps = (item || {}) as Record<string, unknown>;
+                        const prov = String(ps.provider ?? "provider");
+                        const st = String(ps.status ?? "unknown");
+                        const cnt = typeof ps.count === "number" ? ps.count : 0;
+                        const ms = typeof ps.latency_ms === "number" ? `${Math.round(ps.latency_ms)}ms` : "";
+                        const cachedTag = ps.cached ? " cached" : "";
+                        const tone =
+                          st === "ok"
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/25"
+                            : st === "rate_limited"
+                            ? "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
+                            : "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30";
+                        return (
+                          <span
+                            key={`prov-${prov}-${idx}`}
+                            title={typeof ps.error === "string" ? ps.error : undefined}
+                            className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] ${tone}`}
+                          >
+                            {prov}: {st === "ok" ? `${cnt} OK` : st.replace(/_/g, " ")}
+                            {ms ? ` (${ms}${cachedTag})` : ""}
+                          </span>
+                        );
+                      });
+                    }
+                    const formatted =
+                      typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+                    return (
+                      <span
+                        key={k}
+                        className="px-2.5 py-1 rounded-lg bg-white/70 dark:bg-white/[0.04] border border-slate-200/70 dark:border-white/[0.08] font-mono text-[11px]"
+                      >
+                        <span className="text-slate-400">{k.replace(/_/g, " ")}:</span> {formatted}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
             </div>

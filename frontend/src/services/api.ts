@@ -28,6 +28,62 @@ export function setToken(token: string | null): void {
   else localStorage.removeItem("omniagent_token");
 }
 
+export function formatApiError(data: unknown, fallback: string): string {
+  if (!data) return fallback;
+  if (typeof data === "string") return data.trim() || fallback;
+
+  if (Array.isArray(data)) {
+    const parts = data
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const loc = Array.isArray(rec.loc)
+            ? rec.loc.filter((p) => p !== "body").join(".")
+            : "";
+          const msg =
+            typeof rec.msg === "string"
+              ? rec.msg
+              : typeof rec.message === "string"
+              ? rec.message
+              : typeof rec.detail === "string"
+              ? rec.detail
+              : "";
+          if (loc && msg) return `${loc}: ${msg}`;
+          if (msg) return msg;
+          return JSON.stringify(rec);
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("; ") : fallback;
+  }
+
+  if (typeof data === "object") {
+    const rec = data as Record<string, unknown>;
+    if ("detail" in rec && rec.detail !== undefined) {
+      return formatApiError(rec.detail, fallback);
+    }
+    if (typeof rec.message === "string" && rec.message.trim()) return rec.message;
+    if (typeof rec.error === "string" && rec.error.trim()) return rec.error;
+    try {
+      const serialized = JSON.stringify(rec);
+      return serialized && serialized !== "{}" ? serialized : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  return String(data) || fallback;
+}
+
+export function toErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    return err.message && err.message !== "[object Object]" ? err.message : fallback;
+  }
+  return formatApiError(err, fallback);
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers || {});
@@ -38,13 +94,28 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(`${getApiBase()}${path}`, { ...init, headers });
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    const fallback = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+    let rawPayload: unknown = null;
+    let detail = fallback;
     try {
-      const data = await res.json();
-      detail = data.detail || detail;
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        rawPayload = await res.json();
+        detail = formatApiError(rawPayload, fallback);
+      } else {
+        const text = await res.text();
+        rawPayload = text;
+        if (text.trim()) detail = text.trim().slice(0, 300);
+      }
     } catch {
-      /* ignore */
+      /* ignore parse error */
     }
+    console.error("[OmniAgent API Error]", {
+      path,
+      status: res.status,
+      detail,
+      rawPayload,
+    });
     throw new Error(detail);
   }
   if (res.status === 204) return undefined as T;
@@ -86,7 +157,7 @@ export const api = {
     const res = await fetch(`${getApiBase()}/api/documents/${id}/file`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (!res.ok) throw new Error("Failed to open PDF");
+    if (!res.ok) throw new Error("Failed to open file");
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     window.open(url, "_blank", "noopener,noreferrer");
@@ -110,7 +181,7 @@ export const api = {
   getHistory: () => apiFetch<ResearchHistoryItem[]>("/api/research/history"),
   getAnalytics: () => apiFetch<AnalyticsData>("/api/research/analytics"),
 
-  downloadReport: async (id: string, format: "pdf" | "markdown" | "json") => {
+  downloadReport: async (id: string, format: "pdf" | "ieee_pdf" | "latex" | "bibtex" | "markdown" | "json") => {
     const token = getToken();
     const res = await fetch(`${getApiBase()}/api/research/${id}/report?format=${format}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -120,7 +191,18 @@ export const api = {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `omniagent-report-${id}.${format === "markdown" ? "md" : format}`;
+    const ext =
+      format === "markdown"
+        ? "md"
+        : format === "latex"
+        ? "tex"
+        : format === "bibtex"
+        ? "bib"
+        : format === "ieee_pdf"
+        ? "pdf"
+        : format;
+    const prefix = format === "ieee_pdf" || format === "latex" || format === "bibtex" ? "omniagent-ieee" : "omniagent-report";
+    a.download = `${prefix}-${id}.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();

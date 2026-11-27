@@ -35,6 +35,16 @@ function PaperCard({ paper }: { paper: Paper }) {
             <span className="text-[10px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-md bg-violet-500/15 text-violet-600 dark:text-violet-300 border border-violet-500/25">
               {paper.source.replace("_", " ")}
             </span>
+            {paper.is_peer_reviewed === true && (
+              <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
+                Peer-Reviewed
+              </span>
+            )}
+            {paper.is_peer_reviewed === false && (
+              <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30">
+                Preprint
+              </span>
+            )}
             {paper.publication_year && (
               <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
                 {paper.publication_year}
@@ -67,7 +77,9 @@ function PaperCard({ paper }: { paper: Paper }) {
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {paper.authors.slice(0, 5).join(", ") || "Unknown authors"}
             {paper.authors.length > 5 ? " et al." : ""}
+            {paper.venue ? ` • ${paper.venue}` : ""}
             {paper.doi ? ` • DOI: ${paper.doi}` : ""}
+            {paper.arxiv_id ? ` • arXiv:${paper.arxiv_id}` : ""}
             {paper.citation_count !== null && paper.citation_count !== undefined
               ? ` • ${paper.citation_count} citations`
               : ""}
@@ -283,11 +295,19 @@ export function ResearchResultsView({
     });
   };
 
-  const handleExport = async (fmt: "pdf" | "markdown" | "json") => {
+  const handleExport = async (fmt: "ieee_pdf" | "latex" | "bibtex" | "markdown" | "json") => {
     setExportingFmt(fmt);
     try {
       await api.downloadReport(session.id, fmt);
-      onNotify?.(`Exported ${fmt.toUpperCase()} research report.`);
+      const label =
+        fmt === "ieee_pdf"
+          ? "IEEE Two-Column PDF"
+          : fmt === "latex"
+          ? "IEEE LaTeX (.tex)"
+          : fmt === "bibtex"
+          ? "BibTeX (.bib)"
+          : fmt.toUpperCase();
+      onNotify?.(`Exported ${label} research report.`);
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : "Export failed");
     } finally {
@@ -342,20 +362,28 @@ export function ResearchResultsView({
             </div>
 
             {/* Consistent Segmented Export Controls */}
-            <div className="inline-flex items-center rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-100/60 dark:bg-white/[0.03] p-1 gap-1">
+            <div className="inline-flex flex-wrap items-center rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-100/60 dark:bg-white/[0.03] p-1 gap-1">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-2 hidden sm:inline">
                 Export
               </span>
-              {(["pdf", "markdown", "json"] as const).map((fmt) => (
+              {(
+                [
+                  { id: "ieee_pdf", label: "IEEE PDF" },
+                  { id: "latex", label: "LaTeX" },
+                  { id: "bibtex", label: "BibTeX" },
+                  { id: "markdown", label: "MD" },
+                  { id: "json", label: "JSON" },
+                ] as const
+              ).map(({ id, label }) => (
                 <button
-                  key={fmt}
+                  key={id}
                   type="button"
                   disabled={exportingFmt !== null}
-                  onClick={() => handleExport(fmt)}
+                  onClick={() => handleExport(id)}
                   className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg hover:bg-violet-500/15 hover:text-violet-600 dark:hover:text-violet-300 transition-colors disabled:opacity-50"
                 >
                   <Download className="w-3 h-3 text-violet-500 dark:text-violet-400" />
-                  {exportingFmt === fmt ? "..." : fmt === "markdown" ? "MD" : fmt.toUpperCase()}
+                  {exportingFmt === id ? "..." : label}
                 </button>
               ))}
             </div>
@@ -597,17 +625,57 @@ export function ResearchResultsView({
                   </span>
                 </div>
                 <div className="whitespace-pre-line">{m.content}</div>
+                {m.role === "assistant" && m.meta?.live_discovery?.executed && (
+                  <div className="mt-3 pt-2.5 border-t border-slate-200/60 dark:border-white/[0.07] space-y-1.5">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-cyan-600 dark:text-cyan-300">
+                      Live Academic API Search ({m.meta.live_discovery.papers_count} ranked records)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {m.meta.live_discovery.providers.map((ps, idx) => (
+                        <span
+                          key={`${ps.provider}-${idx}`}
+                          title={ps.error || `${ps.count} results in ${ps.latency_ms ?? 0}ms`}
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                            ps.status === "ok"
+                              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/25"
+                              : ps.status === "rate_limited"
+                              ? "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
+                              : "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30"
+                          }`}
+                        >
+                          {ps.provider}: {ps.status === "ok" ? `${ps.count} OK` : ps.status.replace("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {m.role === "assistant" && m.meta?.sources && m.meta.sources.length > 0 && (
                   <div className="mt-3 pt-2.5 border-t border-slate-200/60 dark:border-white/[0.07] flex flex-wrap gap-1.5">
-                    {m.meta.sources.slice(0, 4).map((s) => (
-                      <span
-                        key={s.number}
-                        className="text-[10px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-600 dark:text-violet-300 border border-violet-500/20"
-                      >
-                        [{s.number}] {s.title.slice(0, 36)}
-                        {s.page_number ? ` (p.${s.page_number})` : ""}
-                      </span>
-                    ))}
+                    {m.meta.sources.slice(0, 8).map((s) => {
+                      const isLive = s.evidence_origin === "live_academic_api";
+                      const pillClass = isLive
+                        ? "inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/25 hover:border-cyan-400"
+                        : "inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-600 dark:text-violet-300 border border-violet-500/20";
+                      const label = `[${s.number}] ${isLive ? "LIVE · " : ""}${s.title.slice(0, 40)}${
+                        s.page_number ? ` (p.${s.page_number})` : ""
+                      }`;
+                      return s.url ? (
+                        <a
+                          key={s.number}
+                          href={s.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={pillClass}
+                        >
+                          {label}
+                          <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                        </a>
+                      ) : (
+                        <span key={s.number} className={pillClass}>
+                          {label}
+                        </span>
+                      );
+                    })}
                   </div>
                 )}
               </div>
